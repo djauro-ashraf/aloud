@@ -1,4 +1,92 @@
-# Changes: PDF highlighting, word highlight, tap-to-read, web quick-save
+# Changes
+
+## Round 3: more real-world books
+
+Found by running two more files through the app's real code: a 216-page light
+novel PDF (PDFium text, the app's cleaner and page matcher) and a 55-chapter
+EPUB (the app's real `EpubImporter`).
+
+**Wrong line highlighted when a line repeats (PDF).** Blocks were matched to the
+page independently, so a line that occurs twice ("Huh?", "I nod.", a TOC entry
+and its heading) was always found at its first occurrence, and a short line could
+settle on a near-duplicate. Blocks are now matched in reading order, each after
+the previous one, and a short block must match word for word. Blocks matched out
+of reading order: novel 5.7% to 0%, report 11.1% to 0%.
+
+**Headings lost their number (PDF).** A superscript ordinal ("1<sup>st</sup>
+Time") reaches the text as `1` and `st Time`; the lone `1` was deleted as a page
+number. The pair is now joined into one heading (`1st Time`, `27,753rd Time`).
+Site watermarks on a few pages (`OceanofPDF.com`) are removed.
+
+**EPUB.** A watermark opening and closing every chapter was read aloud 55 times;
+blank paragraphs that separate scenes were ignored. Repeated chapter-edge
+boilerplate is removed and blank separators become scene breaks (kept only when
+blank paragraphs are rare in the book, so books that use them as spacing are
+unaffected). Re-add an EPUB to benefit; only PDFs have *Re-process*.
+
+**Smaller:** a tap on a dense dialogue page resolves about 7x faster (page words
+are tokenised once, not per block); a page outline is no longer drawn for a line
+that is only punctuation (`...`).
+
+**Verified**: 177 core tests pass with 0 lint issues; narrator 15, highlight 9,
+saved URLs 4, `Doc.textVersion` 5. Importers analysed against the real `html`,
+`archive` and `xml` packages; no new diagnostic anywhere in the project versus
+your original. `PdfCleanup.version` is now 3, so PDFs prepared earlier are
+offered a re-process again.
+**Not verified here**: the app was not built or run on a device.
+
+---
+
+## Round 2: reliability on real PDFs
+
+Found by running a real 51-page report through the same PDFium text extraction
+the app uses, then through `PdfCleanup` and the page matcher.
+
+**Root cause of the flaky double-tap and the "whole previous page" highlight.**
+The cleaner glued the acknowledgement, the whole table of contents and the lists
+of figures/tables into one 13,055-character paragraph spanning six pages. Its
+sentences could not be located, so the view outlined the page the block started
+on, and taps on pages past the matcher's reach found nothing. It was not a timing
+problem, though the page is now also kept covered until it is ready.
+
+**Cleaner (`aloud_core`)**
+- Running heads whose tail changes per section, roman-numbered footers, and
+  identical heads on a few pages are removed. A footer glued onto a line by
+  PDFium's removed-hyphen marker is split off.
+- Dot-leader table-of-contents entries become one clean line each.
+- Headings, bullets and captions start their own paragraph; a paragraph never
+  spans more than two pages; PDFium control characters and private-use glyphs
+  are removed.
+- On the test report: longest paragraph 13,055 → 2,088 characters, 0 header or
+  footer leftovers, 99.85% of words locatable on their page.
+
+**Existing books**: a PDF imported earlier keeps its old paragraphs. The reader
+offers a one-time **Re-process** (also in the menu as *Re-process text*); the
+place is kept by page. Nothing is replaced unless the new text was fully built.
+
+**Ready before use**: the PDF view stays behind "Preparing pages…" until the
+viewer, page text and block positions near the reading position are ready, then
+keeps the pages ahead prepared while scrolling. A slow tap shows a progress bar
+instead of a premature "no text" message. A failed page load is never cached.
+
+**Player bar**: the seek slider and the forward-10-seconds icon (which actually
+skipped a sentence) are gone. Sentence skips use matching chevrons, paragraph
+skips keep their icons, and a read-only line shows the position
+("Page 12 of 51 · 23%"). The page outline for an unlocated sentence now appears
+only when nothing of its block can be found.
+
+**Verified**: 149 core tests pass with 0 lint issues (67 new across both rounds);
+narrator 15, highlight 9, saved URLs 4, `Doc.textVersion` 5. `dart analyze` with
+the project's lint rules against the real Flutter, material_ui, Riverpod, pdfrx
+and go_router sources reports no new issue anywhere in the project.
+**Not verified here**: the app was not built or run on a device.
+
+**Try**: re-process the report PDF, double-tap in the table of contents and on
+the first pages; headers/footers should no longer be read.
+
+---
+
+## Round 1: PDF highlighting, word highlight, tap-to-read, web quick-save
 
 Restores the parts of the old app that mattered most for daily use, without
 reintroducing the old code's complexity. See `docs/FEATURE_MAP.md` for the

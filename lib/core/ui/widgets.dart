@@ -175,9 +175,9 @@ Future<String?> promptText(
 }
 
 extension SnackX on BuildContext {
-  void snack(String message, {SnackBarAction? action}) {
+  void snack(String message, {SnackBarAction? action, Duration duration = const Duration(seconds: 4)}) {
     ScaffoldMessenger.of(this)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message), action: action));
+      ..showSnackBar(SnackBar(content: Text(message), action: action, duration: duration));
   }
 }

@@ -42,6 +42,7 @@ final class Doc {
     this.sourceFile,
     this.hasCover = false,
     this.sectionSentences = const [],
+    this.textVersion = 0,
   });
 
   final String id;
@@ -79,6 +80,10 @@ final class Doc {
   /// progress can be computed without re-parsing every chapter.
   final List<int> sectionSentences;
 
+  /// Which version of the PDF text clean-up prepared this book (0 for books
+  /// that predate versioning and for kinds that need none).
+  final int textVersion;
+
   bool get started => openedAt != null && (position.section > 0 || position.sentence > 0 || progress > 0);
 
   SortKey get sortKey => SortKey(title: title, addedAt: addedAt, openedAt: openedAt, sizeBytes: sizeBytes);
@@ -100,6 +105,7 @@ final class Doc {
     String? language,
     bool? hasCover,
     List<int>? sectionSentences,
+    int? textVersion,
   }) =>
       Doc(
         id: id,
@@ -121,6 +127,7 @@ final class Doc {
         language: language ?? this.language,
         hasCover: hasCover ?? this.hasCover,
         sectionSentences: sectionSentences ?? this.sectionSentences,
+        textVersion: textVersion ?? this.textVersion,
       );
 
   static const _keep = Object();
@@ -145,6 +152,7 @@ final class Doc {
         if (sourceFile != null) 'sourceFile': sourceFile,
         'hasCover': hasCover,
         'sectionSentences': sectionSentences,
+        if (textVersion != 0) 'textVersion': textVersion,
       };
 
   static Doc fromMap(Map<String, Object?> m) => Doc(
@@ -169,6 +177,7 @@ final class Doc {
         sectionSentences: [
           for (final n in (m['sectionSentences'] as List<Object?>? ?? const [])) (n! as num).toInt(),
         ],
+        textVersion: ((m['textVersion'] as num?) ?? 0).toInt(),
       );
 }
 

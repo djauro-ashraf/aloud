@@ -75,20 +75,27 @@ final class PdfGeometry {
   static const _maxCachedPages = 24;
 
   Future<PdfDocument>? _document;
-  final _texts = <int, PdfPageRawText?>{};
+  final _texts = <int, PdfPageRawText>{};
   final _loading = <int, Future<PdfPageRawText?>>{};
 
-  /// Placements per loaded section, keyed by the section object itself so a
+  /// Pages whose character boxes can never be lined up with their text, so
+  /// asking again would not help.
+  final _unusable = <int>{};
+
+  /// Placers per loaded section, keyed by the section object itself so a
   /// reloaded chapter starts clean and old ones are collected with it.
-  final _placements = Expando<Map<int, BlockPlacement?>>('placements');
+  final _placers = Expando<SectionPlacer>('placers');
 
   Future<PdfDocument> _open() => _document ??= PdfDocument.openFile(_path);
 
   Future<int> pageCount() async => (await _open()).pages.length;
 
-  /// Page text, or null when the page has none we can trust.
+  /// Page text, or null when it is not available. A failed load is never
+  /// remembered, so a later call gets another chance.
   Future<PdfPageRawText?> _text(int page) {
-    if (_texts.containsKey(page)) return Future.value(_texts[page]);
+    final cached = _texts[page];
+    if (cached != null) return Future.value(cached);
+    if (_unusable.contains(page)) return Future<PdfPageRawText?>.value();
     return _loading[page] ??= _load(page).whenComplete(() => _loading.remove(page));
   }
 
@@ -96,7 +103,12 @@ final class PdfGeometry {
     final doc = await _open();
     if (page < 0 || page >= doc.pages.length) return null;
     final raw = await doc.pages[page].loadText();
-    final usable = raw == null ? null : _perCodeUnit(raw);
+    if (raw == null) return null;
+    final usable = _perCodeUnit(raw);
+    if (usable == null) {
+      _unusable.add(page);
+      return null;
+    }
     if (_texts.length >= _maxCachedPages) _texts.remove(_texts.keys.first);
     _texts[page] = usable;
     return usable;
@@ -111,32 +123,44 @@ final class PdfGeometry {
 
   /// Where the words of [block] of [section] sit on the pages, or null if the
   /// block has no page or none of it can be found.
+  ///
+  /// Blocks are placed in reading order, each after the one before it, so a
+  /// line that occurs twice on a page lands on the right occurrence.
   Future<BlockPlacement?> placementOf(ReaderSection section, int block) async {
-    final cache = _placements[section] ??= <int, BlockPlacement?>{};
-    if (cache.containsKey(block)) return cache[block];
-
-    final b = section.blocks[block];
-    final page = b.page;
-    BlockPlacement? placement;
-    if (page != null && b.text.isNotEmpty) {
-      final pageCount = await this.pageCount();
-      for (var span = 1; span <= _maxSpan && page + span - 1 < pageCount; span++) {
-        // The block starts on a page without text: nothing to match.
-        if (await _text(page + span - 1) == null && span == 1) break;
-        placement = PdfBlockAligner.align(
-          blockText: b.text,
-          startPage: page,
-          pageCount: pageCount,
-          pageText: (p) => _texts[p]?.fullText,
-          maxPages: span,
-        );
-        final words = placement.words;
-        if (words.isEmpty || placement.piecesOf(words.length - 1) != null) break;
-      }
-      if (placement != null && !placement.isPlaced) placement = null;
+    final page = section.blocks[block].page;
+    if (page == null) return null;
+    final pageCount = await this.pageCount();
+    final placer = _placers[section] ??= SectionPlacer(
+      blocks: [for (final b in section.blocks) (text: b.text, page: b.page)],
+      pageCount: pageCount,
+      pageText: (p) => _texts[p]?.fullText,
+      maxPages: _maxSpan,
+    );
+    // The text of every page the block, or a block it must follow, can touch.
+    final last = (page + _maxSpan - 1).clamp(0, pageCount - 1);
+    for (var p = (page - 1).clamp(0, pageCount - 1); p <= last; p++) {
+      await _text(p);
     }
-    cache[block] = placement;
-    return placement;
+    return placer.placementOf(block);
+  }
+
+  /// Loads the text of the pages around [page] and works out where the blocks
+  /// that can appear there sit, so that highlighting and tapping on them
+  /// answer at once. Yields to the interface between blocks.
+  Future<void> prepare(ReaderSection section, {required int page, int radius = 1}) async {
+    final count = await pageCount();
+    final first = (page - radius).clamp(0, count - 1);
+    final last = (page + radius).clamp(0, count - 1);
+    for (var p = first; p <= last; p++) {
+      await _text(p);
+    }
+    for (var b = 0; b < section.blocks.length; b++) {
+      final start = section.blocks[b].page;
+      // A block can reach these pages if it starts up to a few pages earlier.
+      if (start == null || start > last || start < first - _maxSpan + 1) continue;
+      await placementOf(section, b);
+      await Future<void>.delayed(Duration.zero);
+    }
   }
 
   /// Geometry of one sentence, or null when it cannot be located.
@@ -144,9 +168,16 @@ final class PdfGeometry {
     final placement = await placementOf(section, s.block);
     if (placement == null) return null;
 
+    final pieces = placement.piecesInRange(s.start, s.end);
+    // Hold the page texts here: the shared cache may evict one while another loads.
+    final texts = <int, PdfPageRawText>{};
+    for (final page in {for (final p in pieces) p.page}) {
+      final text = await _text(page);
+      if (text != null) texts[page] = text;
+    }
     final byPage = <int, List<PageBox>>{};
-    for (final piece in placement.piecesInRange(s.start, s.end)) {
-      final text = _texts[piece.page];
+    for (final piece in pieces) {
+      final text = texts[piece.page];
       final box = text == null ? null : boxOf(text, piece);
       if (box != null) byPage.putIfAbsent(piece.page, () => []).add(box);
     }
@@ -155,7 +186,7 @@ final class PdfGeometry {
       lines: {for (final e in byPage.entries) e.key: TextLines.group(e.value)},
       placement: placement,
       firstWord: placement.wordAtOrAfter(s.start) ?? 0,
-      texts: {for (final page in byPage.keys) page: _texts[page]!},
+      texts: {for (final page in byPage.keys) page: texts[page]!},
     );
   }
 

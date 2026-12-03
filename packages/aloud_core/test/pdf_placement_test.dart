@@ -149,4 +149,101 @@ void main() {
       }
     });
   });
+
+  group('reading-order placement', () {
+    SectionPlacer placer(List<String> blocks, List<String?> pages, {List<int?>? starts}) => SectionPlacer(
+          blocks: [for (var i = 0; i < blocks.length; i++) (text: blocks[i], page: starts?[i] ?? 0)],
+          pageCount: pages.length,
+          pageText: (p) => p < pages.length ? pages[p] : null,
+        );
+
+    test('a line that occurs twice is placed on the right occurrence', () {
+      const page = '“Huh?”\nSomething else entirely\n“Huh?”\nThe end of the page';
+      final p = placer(['“Huh?”', 'Something else entirely', '“Huh?”'], [page]);
+      final first = p.placementOf(0)!.piecesOf(0)!.single;
+      final third = p.placementOf(2)!.piecesOf(0)!.single;
+      expect(first.start, page.indexOf('Huh'));
+      expect(third.start, page.lastIndexOf('Huh'));
+    });
+
+    test('placing a later block first still chains from the blocks before it', () {
+      const page = 'I nod.\nShe waits.\nI nod.\nShe leaves.';
+      final p = placer(['I nod.', 'She waits.', 'I nod.', 'She leaves.'], [page]);
+      // Asked for the third block first, as a tap on the page would.
+      expect(p.placementOf(2)!.piecesOf(0)!.single.start, page.lastIndexOf('I nod'));
+    });
+
+    test('without a predecessor a repeated line is found at its first occurrence', () {
+      const page = 'Same line.\nOther.\nSame line.';
+      final r = PdfBlockAligner.align(blockText: 'Same line.', startPage: 0, pageCount: 1, pageText: (_) => page);
+      expect(r.piecesOf(0)!.single.start, 0);
+    });
+
+    test('a short line does not settle on a near-duplicate missing a word', () {
+      const page = '“…S-sorry, just forget it.”\nSomething else here.\n“Ack! S-sorry!!”\nMore text.';
+      final r = PdfBlockAligner.align(blockText: '“Ack! S-sorry!!”', startPage: 0, pageCount: 1, pageText: (_) => page);
+      expect(r.piecesOf(0), isNotNull); // "Ack" is found...
+      expect(r.piecesOf(0)!.single.start, page.indexOf('Ack')); // ...in the right place
+      expect(r.piecesOf(2)!.single.start, page.lastIndexOf('sorry'));
+    });
+
+    test('the end of a placement is the last word found', () {
+      const page = 'one two three four';
+      final r = PdfBlockAligner.align(blockText: 'one two three', startPage: 0, pageCount: 1, pageText: (_) => page);
+      expect(r.end, (page: 0, token: 2));
+    });
+
+    test('a block on a later page is not held back by the previous page', () {
+      final p = placer(
+        ['Alpha beta gamma delta.', 'Echo foxtrot golf hotel.'],
+        ['Alpha beta gamma delta.', 'Echo foxtrot golf hotel.'],
+        starts: [0, 1],
+      );
+      expect(p.placementOf(1)!.piecesOf(0)!.single.page, 1);
+    });
+
+    test('a block whose page text is not there yet is retried, not remembered as lost', () {
+      String? text;
+      final p = SectionPlacer(
+        blocks: [(text: 'Alpha beta gamma', page: 0)],
+        pageCount: 1,
+        pageText: (_) => text,
+      );
+      expect(p.placementOf(0), isNull);
+      text = 'Alpha beta gamma';
+      expect(p.placementOf(0), isNotNull);
+    });
+
+    test('a block with no page or no text has no placement', () {
+      final p = SectionPlacer(
+        blocks: [(text: 'Words here', page: null), (text: '', page: 0)],
+        pageCount: 1,
+        pageText: (_) => 'Words here',
+      );
+      expect(p.placementOf(0), isNull);
+      expect(p.placementOf(1), isNull);
+    });
+
+    test('a block deep on a page of 120 short lines still lands on its own occurrence', () {
+      final lines = [for (var i = 0; i < 120; i++) i.isEven ? '“Huh?”' : 'Reply number $i.'];
+      final page = lines.join('\n');
+      final p = placer(lines, [page]);
+      // The 119th-from-the-top repeated line, asked for cold, as a tap would.
+      final start = p.placementOf(118)!.piecesOf(0)!.first.start;
+      // Line 118 starts after 118 lines and their newlines; the match is after its opening quote.
+      expect(start, page.split('\n').take(118).join('\n').length + 2);
+    });
+
+    test('blocks stay in reading order across a whole page of repeated dialogue', () {
+      final lines = [for (var i = 0; i < 12; i++) i.isEven ? '“Huh?”' : 'Line number ${['one', 'two', 'three', 'four', 'five', 'six'][i ~/ 2]} here.'];
+      final page = lines.join('\n');
+      final p = placer(lines, [page]);
+      var previous = -1;
+      for (var i = 0; i < lines.length; i++) {
+        final start = p.placementOf(i)!.piecesOf(0)!.first.start;
+        expect(start > previous, isTrue, reason: 'block $i went backwards');
+        previous = start;
+      }
+    });
+  });
 }

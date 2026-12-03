@@ -9,9 +9,14 @@ typedef ImageResolver = String? Function(String src);
 /// One converter serves EPUB chapters, saved web pages and local .html files,
 /// so every source ends up in the same reader model.
 final class HtmlBlocks {
-  HtmlBlocks({this.resolveImage, this.skipChrome = false});
+  HtmlBlocks({this.resolveImage, this.skipChrome = false, this.markEmptyParagraphs = false});
 
   final ImageResolver? resolveImage;
+
+  /// Leave a [SectionCleanup.spacer] where an empty `<p>` stood. Books often
+  /// use one to separate scenes; the importer decides, once it has seen the
+  /// whole book, whether they are deliberate or just spacing.
+  final bool markEmptyParagraphs;
 
   /// Drop navigation/footers/sidebars (web pages).
   final bool skipChrome;
@@ -97,7 +102,9 @@ final class HtmlBlocks {
         if (_containsBlock(el)) {
           _children(el, out, quote: quote);
         } else {
+          final before = out.length;
           _emitInline(el.nodes, out, kind: quote ? BlockKind.quote : BlockKind.paragraph);
+          if (markEmptyParagraphs && tag == 'p' && out.length == before) out.add(SectionCleanup.spacer);
         }
       default:
         _children(el, out, quote: quote);

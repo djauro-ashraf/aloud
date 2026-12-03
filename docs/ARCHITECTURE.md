@@ -93,6 +93,30 @@ background thread.
   from the engine's per-character bounds, and a `CustomPaint` page overlay draws
   them. Everything up to the rectangles is pure Dart in `aloud_core`.
 
+### PDF text preparation
+
+`PdfCleanup` turns each page's lines into paragraphs. Headers and footers are found
+by looking across pages (repeats with page numbers collapsed, arabic or roman;
+running heads whose tail changes; identical short lines at the top or bottom of
+several pages), PDFium's control characters and private-use glyphs are removed,
+dot-leader table-of-contents entries become one line each, and headings, bullets
+and captions start their own paragraph. A paragraph never spans more than two
+pages, which is what lets every block be located on the page it came from.
+
+Locating a block on its page is `SectionPlacer`: blocks are matched **in reading
+order, each after the end of the one before it**, so a line that occurs twice on
+a page ("Huh?", a TOC entry and its heading) lands on the right occurrence, and a
+short block must match word for word. Bump
+`PdfCleanup.version` whenever its output changes: books prepared by an older
+version are offered a re-process (`ImportService.reprocessPdf`).
+
+### EPUB clean-up across chapters
+
+Some noise can only be told from content by looking at the whole book
+(`SectionCleanup`): a blank `<p>` is a scene break only when blank paragraphs are
+rare in the book (otherwise they are plain spacing), and a short paragraph that
+opens or closes many chapters word for word (a site watermark) is dropped.
+
 ## Testing
 
 | Layer | How |

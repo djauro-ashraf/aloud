@@ -29,11 +29,15 @@ final class PagePiece {
 /// two. A word that could not be found (OCR noise, a symbol the cleaner
 /// dropped) has no pieces — callers simply skip it.
 final class BlockPlacement {
-  const BlockPlacement._(this.words, this._pieces);
+  const BlockPlacement._(this.words, this._pieces, this.end);
 
   /// Words of the block text, in order.
   final List<WordSpan> words;
   final List<List<PagePiece>?> _pieces;
+
+  /// The page and page-word index of the last word placed, or null if none was.
+  /// The next block in reading order must be looked for after this.
+  final ({int page, int token})? end;
 
   /// Pieces of word [index], or null when it was not found on any page.
   List<PagePiece>? piecesOf(int index) => _pieces[index];
@@ -78,6 +82,20 @@ final class BlockPlacement {
   }
 }
 
+/// The words of one page and their comparison keys. Worked out once per page
+/// when many blocks are matched against it.
+final class PageTokens {
+  const PageTokens._(this.spans, this.keys);
+
+  factory PageTokens.of(String text) {
+    final spans = WordTokenizer.spans(text);
+    return PageTokens._(spans, [for (final w in spans) WordTokenizer.key(w.slice(text))]);
+  }
+
+  final List<WordSpan> spans;
+  final List<String> keys;
+}
+
 abstract final class PdfBlockAligner {
   /// Consecutive words that must agree before a match is trusted.
   static const int _anchorWords = 3;
@@ -90,26 +108,36 @@ abstract final class PdfBlockAligner {
   /// is deliberately tolerant: it anchors on a short run of agreeing words,
   /// then follows the block word by word, joining hyphen-split page words and
   /// stepping over stray page words.
+  ///
+  /// Blocks come in reading order, so a block is looked for *after* the end of
+  /// the one before it ([after]). Without that, a line that occurs twice on a
+  /// page ("Huh?", a TOC entry and its heading) would always be found at its
+  /// first occurrence.
   static BlockPlacement align({
     required String blockText,
     required int startPage,
     required int pageCount,
     required String? Function(int page) pageText,
     int maxPages = 4,
+    ({int page, int token})? after,
+    Map<int, PageTokens>? tokenCache,
   }) {
     final words = WordTokenizer.spans(blockText);
     final keys = [for (final w in words) WordTokenizer.key(w.slice(blockText))];
     final pieces = List<List<PagePiece>?>.filled(words.length, null);
 
     var t = 0;
+    ({int page, int token})? end;
     final lastPage = (startPage + maxPages).clamp(0, pageCount);
     for (var page = startPage; page < lastPage && t < keys.length; page++) {
       final text = pageText(page);
       if (text == null) continue;
-      final pw = WordTokenizer.spans(text);
-      final pk = [for (final w in pw) WordTokenizer.key(w.slice(text))];
+      final tokens = tokenCache?[page] ?? PageTokens.of(text);
+      tokenCache?[page] = tokens;
+      final pw = tokens.spans;
+      final pk = tokens.keys;
 
-      var from = 0;
+      var from = page == startPage && after != null && after.page == page ? after.token + 1 : 0;
       while (t < keys.length && from < pk.length) {
         final anchor = _findAnchor(keys, t, pk, from);
         if (anchor < 0) break;
@@ -122,6 +150,7 @@ abstract final class PdfBlockAligner {
               for (var q = step.start; q < step.start + step.used; q++)
                 PagePiece(page, pw[q].start, pw[q].end),
             ];
+            end = (page: page, token: step.start + step.used - 1);
           }
           t = step.t;
           p = step.p;
@@ -129,18 +158,22 @@ abstract final class PdfBlockAligner {
         from = p;
       }
     }
-    return BlockPlacement._(words, pieces);
+    return BlockPlacement._(words, pieces, end);
   }
 
   /// Earliest page word index ≥ [from] where the next few block words agree,
   /// allowing a single slip (a stray page word or a missing displayed word).
   static int _findAnchor(List<String> keys, int t, List<String> pk, int from) {
-    final goal = (keys.length - t).clamp(1, _anchorWords);
+    final remaining = keys.length - t;
+    final goal = remaining.clamp(1, _anchorWords);
+    // A short block must match word for word. With only a few words, one slip
+    // would let it settle on another line that shares most of them.
+    final slips = remaining > _anchorWords ? 1 : 0;
     for (var q = from; q < pk.length; q++) {
       var tt = t;
       var p = q;
       var placed = 0;
-      var slack = 1;
+      var slack = slips;
       while (placed < goal && tt < keys.length && p < pk.length) {
         final step = _step(keys, tt, pk, p);
         if (step == null) break;
@@ -149,7 +182,7 @@ abstract final class PdfBlockAligner {
         tt = step.t;
         p = step.p;
       }
-      if (placed >= goal || (tt == keys.length && placed >= 2)) return q;
+      if (placed >= goal || (tt == keys.length && placed >= 2 && slips > 0)) return q;
     }
     return -1;
   }

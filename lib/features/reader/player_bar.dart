@@ -1,16 +1,16 @@
-import 'dart:math';
-
+import 'package:aloud_core/aloud_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/core_providers.dart';
 import '../../core/prefs.dart';
 import '../../core/util/format.dart';
+import '../../data/models/models.dart';
 import 'reader_sheets.dart';
 import 'reading_controller.dart';
 
-/// Transport controls under the text: seek bar, play/pause, skips, speed,
-/// sleep timer and the settings sheet.
+/// Transport controls under the text: where you are in the book, play/pause,
+/// skips by sentence and paragraph, speed, sleep timer and the settings sheet.
 class PlayerBar extends ConsumerWidget {
   const PlayerBar({super.key});
 
@@ -20,8 +20,8 @@ class PlayerBar extends ConsumerWidget {
     final ctrl = ref.read(readingProvider.notifier);
     final scheme = Theme.of(context).colorScheme;
     final speed = ref.pref(Prefs.speed);
-    final length = s.index?.length ?? 0;
     final busy = s.loading || s.translating;
+    final position = _Position.of(s);
 
     return Material(
       color: scheme.surfaceContainer,
@@ -33,11 +33,7 @@ class PlayerBar extends ConsumerWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              _SeekBar(
-                value: s.cursor,
-                length: length,
-                onSeek: (i) => ctrl.seekToSentence(i),
-              ),
+              _ProgressLine(position: position),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -51,7 +47,8 @@ class PlayerBar extends ConsumerWidget {
                     onPressed: ctrl.previousParagraph,
                   ),
                   IconButton(
-                    icon: const Icon(Icons.replay),
+                    icon: const Icon(Icons.chevron_left),
+                    iconSize: 32,
                     tooltip: 'Previous sentence',
                     onPressed: ctrl.previousSentence,
                   ),
@@ -68,7 +65,8 @@ class PlayerBar extends ConsumerWidget {
                           ),
                   ),
                   IconButton(
-                    icon: const Icon(Icons.forward_10),
+                    icon: const Icon(Icons.chevron_right),
+                    iconSize: 32,
                     tooltip: 'Next sentence',
                     onPressed: ctrl.nextSentence,
                   ),
@@ -88,13 +86,6 @@ class PlayerBar extends ConsumerWidget {
                   ),
                 ],
               ),
-              if (s.sectionCount > 1)
-                Text(
-                  '${s.sectionTitle.isEmpty ? 'Section' : s.sectionTitle}  ·  ${s.section + 1}/${s.sectionCount}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-                ),
             ],
           ),
         ),
@@ -103,36 +94,77 @@ class PlayerBar extends ConsumerWidget {
   }
 }
 
-/// Seek slider over the sentences of the current section.
-class _SeekBar extends StatefulWidget {
-  const _SeekBar({required this.value, required this.length, required this.onSeek});
+/// Where the reader is in the book, as something a person would say.
+///
+/// A PDF is described by its page ("Page 12 of 51"), anything else by its
+/// chapter ("Chapter 3 of 12"). The figure is how far through the whole book
+/// the current sentence is.
+final class _Position {
+  const _Position({required this.fraction, this.label});
 
-  final int value;
-  final int length;
-  final void Function(int sentence) onSeek;
+  final double fraction;
+  final String? label;
 
-  @override
-  State<_SeekBar> createState() => _SeekBarState();
+  static const none = _Position(fraction: 0);
+
+  static _Position of(ReadingState s) {
+    final index = s.index;
+    if (index == null || index.isEmpty) return none;
+
+    final page = _page(s);
+    final pages = s.doc?.pageCount ?? 0;
+    if (page != null && pages > 0) {
+      return _Position(fraction: (page / pages).clamp(0.0, 1.0), label: 'Page $page of $pages');
+    }
+    return _Position(
+      fraction: ReadingProgress.fraction(
+        section: s.section,
+        sectionCount: s.sectionCount,
+        sentence: s.cursor,
+        sentenceCount: index.length,
+      ),
+      label: s.sectionCount > 1 ? 'Chapter ${s.section + 1} of ${s.sectionCount}' : null,
+    );
+  }
+
+  /// The printed page of the current sentence, counted from 1.
+  static int? _page(ReadingState s) {
+    final content = s.content;
+    final index = s.index;
+    if (content == null || index == null || index.isEmpty || s.doc?.kind != DocKind.pdf) return null;
+    final page = content.blocks[index.sentences[s.cursor.clamp(0, index.length - 1)].block].page;
+    return page == null ? null : page + 1;
+  }
 }
 
-class _SeekBarState extends State<_SeekBar> {
-  double? _drag;
+/// A thin, read-only progress bar with its label. It reports; it is not a
+/// control, so nothing about it can be dragged and left doing nothing.
+class _ProgressLine extends StatelessWidget {
+  const _ProgressLine({required this.position});
+
+  final _Position position;
 
   @override
   Widget build(BuildContext context) {
-    final max0 = max(1, widget.length - 1).toDouble();
-    final v = (_drag ?? widget.value.toDouble()).clamp(0.0, max0);
-    return SliderTheme(
-      data: SliderTheme.of(context).copyWith(trackHeight: 3, thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6)),
-      child: Slider(
-        value: v,
-        min: 0,
-        max: max0,
-        onChanged: widget.length <= 1 ? null : (x) => setState(() => _drag = x),
-        onChangeEnd: (x) {
-          setState(() => _drag = null);
-          widget.onSeek(x.round());
-        },
+    final theme = Theme.of(context);
+    final style = theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 2),
+      child: Column(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(value: position.fraction, minHeight: 3),
+          ),
+          const SizedBox(height: 4),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(position.label ?? '', style: style),
+              Text('${(position.fraction * 100).floor()}%', style: style),
+            ],
+          ),
+        ],
       ),
     );
   }

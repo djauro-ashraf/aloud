@@ -96,14 +96,14 @@ abstract final class EpubImporter {
     // Chapters
     final images = <String, Uint8List>{};
     final imageRefs = <String, String>{};
-    final sections = <ReaderSection>[];
+    final built = <ReaderSection>[];
     for (final path in spine) {
       final text = read(path);
       if (text == null) continue;
       final doc = html.parse(text);
       final root = doc.body ?? doc.documentElement;
       if (root == null) continue;
-      final blocks = HtmlBlocks(resolveImage: (src) {
+      final blocks = HtmlBlocks(markEmptyParagraphs: true, resolveImage: (src) {
         if (src.startsWith('data:')) return null;
         final full = resolve(path, src);
         final existing = imageRefs[full];
@@ -118,11 +118,14 @@ abstract final class EpubImporter {
       if (blocks.isEmpty) continue;
 
       final firstHeading = blocks.where((b) => b.kind == BlockKind.heading).firstOrNull?.text;
-      sections.add(ReaderSection(
-        title: tocTitles[path] ?? firstHeading ?? 'Section ${sections.length + 1}',
+      built.add(ReaderSection(
+        title: tocTitles[path] ?? firstHeading ?? 'Section ${built.length + 1}',
         blocks: blocks,
       ));
     }
+    // Blank paragraphs that mean "new scene", and a watermark repeated in every
+    // chapter, can only be told from spacing and story by looking at the book.
+    final sections = SectionCleanup.dropRepeatedBoilerplate(SectionCleanup.resolveSpacers(built));
     if (sections.every((s) => s.blocks.every((b) => !b.isSpeakable))) {
       throw const ImportException('No readable text found (the EPUB may be image-only or DRM-protected).');
     }

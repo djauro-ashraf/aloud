@@ -281,6 +281,25 @@ class ReadingController extends Notifier<ReadingState> {
         sentence: pos.sentence);
   }
 
+  /// Reloads the open book from storage, at the position stored with it.
+  ///
+  /// Used after the book's text was rebuilt: the stored position was already
+  /// carried over to the new text, and saving the old in-memory one on the way
+  /// out would undo that.
+  Future<void> reloadFromStorage() async {
+    final id = state.doc?.id;
+    if (id == null) return;
+    _openToken++;
+    _openingId = null;
+    _saver.flush(() {});
+    _sleepTimer?.cancel();
+    await _narrator.stop();
+    _originalIndex = null;
+    ref.read(wordCursorProvider.notifier).set(null);
+    state = const ReadingState(loading: true);
+    await open(id);
+  }
+
   Future<void> _closeCurrent() async {
     _saver.flush(() {});
     if (state.hasDoc && state.index != null) await _savePosition();

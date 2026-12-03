@@ -41,7 +41,7 @@ Future<List<Doc>> importFiles(
     barrierDismissible: false,
     builder: (_) => PopScope(
       canPop: false,
-      child: _ProgressDialog(progress: progress, onCancel: () => cancelled = true),
+      child: _ProgressDialog(title: 'Importing', progress: progress, onCancel: () => cancelled = true),
     ),
   ));
 
@@ -91,16 +91,65 @@ Future<List<Doc>> importFiles(
   return docs;
 }
 
-class _ProgressDialog extends StatelessWidget {
-  const _ProgressDialog({required this.progress, required this.onCancel});
+/// Re-reads [doc] with the current PDF text clean-up behind a cancellable
+/// progress dialog. Returns the updated book; null if the user cancelled or it
+/// failed (in which case the reason has been shown and the book is unchanged).
+Future<Doc?> reprocessPdfWithProgress(BuildContext context, WidgetRef ref, Doc doc) async {
+  final importer = ref.read(servicesProvider).importer;
+  final progress = ValueNotifier<(double, String)>((0, 'Starting…'));
+  var cancelled = false;
 
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: _ProgressDialog(title: 'Re-processing', progress: progress, onCancel: () => cancelled = true),
+    ),
+  );
+
+  Doc? updated;
+  String? failure;
+  try {
+    updated = await importer.reprocessPdf(
+      doc,
+      onProgress: (frac, status) => progress.value = (frac, status),
+      isCancelled: () => cancelled,
+    );
+  } on ImportException catch (e) {
+    if (!cancelled) failure = e.message;
+  } on Exception catch (e) {
+    failure = '$e';
+  }
+
+  if (context.mounted) {
+    Navigator.of(context, rootNavigator: true).pop();
+    if (failure != null) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Could not re-process'),
+          content: Text(failure!),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+        ),
+      );
+    }
+  }
+  progress.dispose();
+  return updated;
+}
+
+class _ProgressDialog extends StatelessWidget {
+  const _ProgressDialog({required this.title, required this.progress, required this.onCancel});
+
+  final String title;
   final ValueNotifier<(double, String)> progress;
   final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Importing'),
+      title: Text(title),
       content: ValueListenableBuilder<(double, String)>(
         valueListenable: progress,
         builder: (_, p, _) => Column(

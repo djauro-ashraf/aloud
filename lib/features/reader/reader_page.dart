@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:aloud_core/aloud_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,6 +13,7 @@ import '../../core/prefs.dart';
 import '../../core/ui/widgets.dart';
 import '../../data/models/models.dart';
 import '../comics/comic_reader_view.dart';
+import '../library/import_flow.dart';
 import '../web_import/browser_page.dart';
 import '../web_import/web_import_service.dart';
 import 'highlight_sheet.dart';
@@ -31,15 +33,22 @@ class ReaderPage extends ConsumerStatefulWidget {
   ConsumerState<ReaderPage> createState() => _ReaderPageState();
 }
 
+/// Books already offered a re-process during this run, so the offer is made once.
+final _offeredReprocess = <String>{};
+
 class _ReaderPageState extends ConsumerState<ReaderPage> {
   final _pdf = PdfViewerController();
   bool _pageMode = true;
   bool _fetching = false;
 
+  /// Changes after a re-process so the page view starts afresh on the new text.
+  Key _pageViewKey = UniqueKey();
+
   @override
   void initState() {
     super.initState();
     unawaited(Future<void>.microtask(() => ref.read(readingProvider.notifier).open(widget.docId)));
+    ref.listenManual<Doc?>(docProvider(widget.docId), (_, doc) => _offerReprocess(doc), fireImmediately: true);
     ref.listenManual<bool>(
       settingsProvider.select((m) => Prefs.keepScreenOn.read(m)),
       (_, keepOn) => unawaited(keepOn ? WakelockPlus.enable() : WakelockPlus.disable()),
@@ -140,14 +149,60 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
                 const PopupMenuItem(value: 'more', child: Text('Fetch more chapters')),
               if (doc.kind == DocKind.web && (doc.nextUrl ?? doc.sourceUrl) != null)
                 const PopupMenuItem(value: 'browse', child: Text('Browse & add chapters')),
+              if (isPdf) const PopupMenuItem(value: 'reprocess', child: Text('Re-process text')),
               if (doc.sourceUrl != null) const PopupMenuItem(value: 'open', child: Text('Open original page')),
             ],
           ),
         ],
       ),
-      body: showPages ? PdfReaderView(doc: doc, controller: _pdf) : const TextReaderView(bottomPadding: 40),
+      body: showPages
+          ? PdfReaderView(key: _pageViewKey, doc: doc, controller: _pdf)
+          : const TextReaderView(bottomPadding: 40),
       bottomNavigationBar: _fetching ? const LinearProgressIndicator() : const PlayerBar(),
     );
+  }
+
+  /// A PDF prepared by an older text clean-up keeps its old paragraphs, which
+  /// can make highlighting and tapping unreliable. Offers once to rebuild them.
+  void _offerReprocess(Doc? doc) {
+    if (doc == null || doc.kind != DocKind.pdf || doc.textVersion >= PdfCleanup.version) return;
+    if (!_offeredReprocess.add(doc.id)) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      context.snack(
+        'This PDF was prepared with an older text clean-up. Re-process it for cleaner reading and highlighting.',
+        duration: const Duration(seconds: 12),
+        action: SnackBarAction(label: 'Re-process', onPressed: () => unawaited(_reprocess(doc, askFirst: false))),
+      );
+    });
+  }
+
+  /// Rebuilds the PDF's text with the current clean-up and reopens it where the
+  /// reader was.
+  Future<void> _reprocess(Doc doc, {bool askFirst = true}) async {
+    if (askFirst) {
+      final ok = await confirm(
+        context,
+        title: 'Re-process this PDF?',
+        message: 'The book is read again with the latest text clean-up, which removes headers and footers and '
+            'improves highlighting and tapping. Your place is kept.',
+        confirmLabel: 'Re-process',
+      );
+      if (!ok || !mounted) return;
+    }
+    final ctrl = ref.read(readingProvider.notifier);
+    await ctrl.pause(); // stops speaking and stores the exact place
+    if (!mounted) return;
+    final fresh = await ref.read(servicesProvider).library.getDoc(doc.id) ?? doc;
+    if (!mounted) return;
+    final updated = await reprocessPdfWithProgress(context, ref, fresh);
+    if (!mounted) return;
+    if (updated != null) {
+      await ctrl.reloadFromStorage();
+      if (!mounted) return;
+      setState(() => _pageViewKey = UniqueKey());
+      context.snack('Text re-processed.');
+    }
   }
 
   Future<void> _onMenu(String v, Doc doc) async {
@@ -161,6 +216,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
       case 'open':
         final u = Uri.tryParse(doc.sourceUrl ?? '');
         if (u != null) await launchUrl(u, mode: LaunchMode.externalApplication);
+      case 'reprocess':
+        await _reprocess(doc);
       case 'browse':
         // Opens the site at the next chapter; whatever is saved there joins this book.
         final start = doc.nextUrl ?? doc.sourceUrl!;

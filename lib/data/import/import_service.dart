@@ -213,9 +213,70 @@ final class ImportService {
       language: book.language,
       sourceFile: sourceFile,
       hasCover: cover != null,
+      textVersion: kind == DocKind.pdf ? PdfCleanup.version : 0,
     );
     await _library.putDoc(doc);
     return doc;
+  }
+
+  // ── Re-processing ──────────────────────────────────────────────────────
+
+  /// Re-reads a stored PDF with the current text clean-up, keeping the book's
+  /// title, shelf and the reader's place. The place is carried over by page,
+  /// because section boundaries move when the text is rebuilt.
+  ///
+  /// The new text is fully prepared before anything is replaced, so a failure
+  /// or a cancel leaves the book exactly as it was.
+  Future<Doc> reprocessPdf(Doc doc, {ImportProgress? onProgress, bool Function()? isCancelled}) async {
+    if (doc.kind != DocKind.pdf) throw const ImportException('Only PDF books can be re-processed.');
+    final source = _paths.sourceFile(doc.id, doc.sourceFile ?? 'source.pdf');
+    if (!await source.exists()) {
+      throw const ImportException('The original PDF is no longer stored, so it cannot be re-processed.');
+    }
+    final page = await _pageOfPosition(doc);
+    final book = await PdfImporter(ocr: _ocr).parse(
+      source.path,
+      fallbackTitle: doc.title,
+      tmp: _paths.tempDir,
+      onProgress: onProgress,
+      isCancelled: isCancelled,
+    );
+    final sections = book.sections.where((s) => s.blocks.isNotEmpty).toList();
+    if (sections.isEmpty) throw const ImportException('No readable text was found.');
+
+    await _content.writeAll(doc.id, sections);
+    for (var i = sections.length; i < doc.sectionCount; i++) {
+      final stale = _paths.sectionFile(doc.id, i);
+      if (await stale.exists()) await stale.delete();
+    }
+    final updated = doc.copyWith(
+      sectionCount: sections.length,
+      pageCount: book.pageCount,
+      position: page == null ? ReadingPosition.start : await _positionOfPage(doc.id, sections.length, page),
+      sectionSentences: const [],
+      textVersion: PdfCleanup.version,
+    );
+    await _library.putDoc(updated);
+    return updated;
+  }
+
+  /// The page the reader is on, or null when it cannot be told.
+  Future<int?> _pageOfPosition(Doc doc) async {
+    final section = await _content.readSection(doc.id, doc.position.section);
+    final index = SectionIndex.build(section);
+    if (index.isEmpty) return null;
+    final sentence = index.sentences[doc.position.sentence.clamp(0, index.length - 1)];
+    return section.blocks[sentence.block].page;
+  }
+
+  /// The first sentence on [page] in the freshly written sections.
+  Future<ReadingPosition> _positionOfPage(String id, int count, int page) async {
+    final map = PdfSectionMap(count: count, read: (i) => _content.readSection(id, i));
+    final section = await map.sectionOfPage(page);
+    if (section == null) return ReadingPosition.start;
+    final content = await _content.readSection(id, section);
+    final sentence = SectionIndex.build(content).firstSentenceOnPage(content, page);
+    return ReadingPosition(section: section, sentence: sentence ?? 0);
   }
 
   Future<void> _deleteDir(String id) async {
