@@ -13,7 +13,6 @@ import '../listen/audio_handler.dart';
 import '../listen/backend_factory.dart';
 import '../listen/engines/speech_backend.dart';
 import '../listen/narrator.dart';
-import '../translate/translation_providers.dart';
 import '../web_import/web_import_service.dart';
 
 const _keep = Object();
@@ -33,6 +32,9 @@ final class ReadingState {
     this.notice,
     this.translated = false,
     this.translating = false,
+    this.translateProgress,
+    this.chooseLanguage = false,
+    this.preparingAudio = false,
     this.sleepEnd,
     this.sleepAtChapterEnd = false,
     this.prepareProgress,
@@ -56,6 +58,15 @@ final class ReadingState {
   final String? notice;
   final bool translated;
   final bool translating;
+
+  /// 0‥1 once the first batch is back; null while preparing.
+  final double? translateProgress;
+
+  /// The last [notice] asks the user to say what language the text is in.
+  final bool chooseLanguage;
+
+  /// Playback was asked for but nothing can be heard yet.
+  final bool preparingAudio;
   final DateTime? sleepEnd;
   final bool sleepAtChapterEnd;
 
@@ -91,6 +102,9 @@ final class ReadingState {
     Object? notice = _keep,
     bool? translated,
     bool? translating,
+    Object? translateProgress = _keep,
+    bool? chooseLanguage,
+    bool? preparingAudio,
     Object? sleepEnd = _keep,
     bool? sleepAtChapterEnd,
     Object? prepareProgress = _keep,
@@ -108,6 +122,10 @@ final class ReadingState {
         notice: identical(notice, _keep) ? this.notice : notice as String?,
         translated: translated ?? this.translated,
         translating: translating ?? this.translating,
+        translateProgress:
+            identical(translateProgress, _keep) ? this.translateProgress : translateProgress as double?,
+        chooseLanguage: chooseLanguage ?? this.chooseLanguage,
+        preparingAudio: preparingAudio ?? this.preparingAudio,
         sleepEnd: identical(sleepEnd, _keep) ? this.sleepEnd : sleepEnd as DateTime?,
         sleepAtChapterEnd: sleepAtChapterEnd ?? this.sleepAtChapterEnd,
         prepareProgress: identical(prepareProgress, _keep) ? this.prepareProgress : prepareProgress as double?,
@@ -147,6 +165,24 @@ class ReadingController extends Notifier<ReadingState> {
   String? _language;
   SectionIndex? _originalIndex;
   int _openToken = 0;
+
+  /// Every section load gets a number; only the newest may change the state.
+  int _loadToken = 0;
+  int _targetSection = 0;
+  CancelToken? _translating;
+
+  /// Bumped by play and pause, so a slow start cannot override a later pause.
+  int _playIntent = 0;
+
+  /// Only the latest chosen sentence is spoken.
+  int _seek = 0;
+
+  /// Sound has been heard since playback started.
+  bool _heard = false;
+  Timer? _preparingTimer;
+
+  /// Whether the section on screen holds translated text.
+  bool _contentTranslated = false;
   String? _openingId;
   bool _wantAutoplay = false;
 
@@ -185,6 +221,8 @@ class ReadingController extends Notifier<ReadingState> {
       ref.read(fallbackNoticeProvider.notifier).clear();
     });
     ref.onDispose(() {
+      _supersede();
+      _preparingTimer?.cancel();
       _sleepTimer?.cancel();
       _saver.dispose();
       _sub?.cancel();
@@ -214,6 +252,12 @@ class ReadingController extends Notifier<ReadingState> {
           Prefs.pcUrl, Prefs.fallbackToSystem, Prefs.sherpaThreads,
         ].map((p) => '${p.read(m)}').join('|');
     if (sig(prev) != sig(next) && state.hasDoc) unawaited(_restartCurrentSentence());
+
+    final translationChanged = [Prefs.translateProvider, Prefs.translateTarget].any((p) => p.read(prev) != p.read(next));
+    // The settings map has not been replaced yet, so reload after this call.
+    if (translationChanged && state.translated && state.hasDoc) {
+      unawaited(Future<void>.microtask(() => _loadSection(_currentTarget, keepPlace: true)));
+    }
   }
 
   Future<void> _restartCurrentSentence() async {
@@ -254,12 +298,16 @@ class ReadingController extends Notifier<ReadingState> {
     _openingId = docId;
     _wantAutoplay = autoplay;
     final token = ++_openToken;
+    _supersede();
     await _closeCurrent();
+    if (token != _openToken) return;
     state = const ReadingState(loading: true);
 
     final doc = await _s.library.getDoc(docId);
-    if (doc == null || token != _openToken) {
-      if (token == _openToken) _openingId = null;
+    // A newer call owns the state now; leave it alone.
+    if (token != _openToken) return;
+    if (doc == null) {
+      _openingId = null;
       state = const ReadingState();
       return;
     }
@@ -273,7 +321,7 @@ class ReadingController extends Notifier<ReadingState> {
     if (token != _openToken) return;
     await _s.library.touch(docId);
 
-    _language = doc.language;
+    _language = doc.sourceLanguage ?? doc.language;
     _rebuildEngine();
     state = ReadingState(doc: doc, toc: toc, loading: true);
     final pos = doc.completed ? ReadingPosition.start : doc.position;
@@ -291,10 +339,15 @@ class ReadingController extends Notifier<ReadingState> {
     if (id == null) return;
     _openToken++;
     _openingId = null;
+    _supersede();
     _saver.flush(() {});
+    _playIntent++;
+    _heard = false;
+    _preparingTimer?.cancel();
     _sleepTimer?.cancel();
     await _narrator.stop();
     _originalIndex = null;
+    _contentTranslated = false;
     ref.read(wordCursorProvider.notifier).set(null);
     state = const ReadingState(loading: true);
     await open(id);
@@ -306,13 +359,19 @@ class ReadingController extends Notifier<ReadingState> {
     _sleepTimer?.cancel();
     await _narrator.stop();
     _originalIndex = null;
+    _contentTranslated = false;
   }
 
   Future<void> close() async {
-    _openToken++;
+    final token = ++_openToken;
     _openingId = null;
     _wantAutoplay = false;
+    _supersede();
+    _playIntent++;
+    _heard = false;
+    _preparingTimer?.cancel();
     await _closeCurrent();
+    if (token != _openToken) return;
     state = const ReadingState();
     _handler.publish(title: '', subtitle: '', playing: false, active: false);
   }
@@ -325,79 +384,180 @@ class ReadingController extends Notifier<ReadingState> {
     await _loadSection(i, play: play || wasPlaying);
   }
 
-  Future<void> _loadSection(int i, {int sentence = 0, int? block, bool play = false}) async {
+  /// Makes every load in progress stale and stops its translation.
+  int _supersede() {
+    _translating?.cancel();
+    _translating = null;
+    return ++_loadToken;
+  }
+
+  /// The section being shown, or about to be.
+  int get _currentTarget => state.loading ? _targetSection : state.section;
+
+  /// Loads section [i]. With [keepPlace], a reload of the section on screen
+  /// continues from wherever the reader is once the new text is ready.
+  Future<void> _loadSection(
+    int i, {
+    int sentence = 0,
+    bool play = false,
+    bool keepPlace = false,
+  }) async {
     final doc = state.doc;
     if (doc == null) return;
-    final token = _openToken;
-    state = state.copyWith(loading: true);
+    final load = _supersede();
+    bool stale() => !ref.mounted || load != _loadToken;
+    _targetSection = i;
+    if (play) _wantAutoplay = true;
+    state = state.copyWith(loading: true, translating: false, translateProgress: null, chooseLanguage: false);
 
-    final original = await _s.content.readSection(doc.id, i);
-    var shown = original;
-    var translated = state.translated;
-    if (translated) {
-      state = state.copyWith(translating: true);
-      try {
-        shown = await ref.read(translationServiceProvider).translate(doc, i, original);
-      } on TranslationException catch (e) {
-        translated = false;
-        state = state.copyWith(notice: e.message);
+    try {
+      final original = await _s.content.readSection(doc.id, i);
+      if (stale()) return;
+      final translator = ref.read(translationServiceProvider);
+      var shown = original;
+      var translated = state.translated;
+      String? language;
+
+      if (translated) {
+        final cancel = _translating = CancelToken();
+        state = state.copyWith(translating: true);
+        try {
+          final outcome = await translator.translate(
+            doc,
+            i,
+            original,
+            cancel: cancel,
+            onProgress: (f) {
+              if (!stale()) state = state.copyWith(translateProgress: f);
+            },
+          );
+          if (stale()) return;
+          shown = outcome.section;
+          language = outcome.language;
+          if (outcome.alreadyInTarget) {
+            state = state.copyWith(notice: 'This chapter is already in ${Languages.nameOf(outcome.language)}.');
+          } else if (outcome.isPartial) {
+            state = state.copyWith(
+              notice: 'Translated ${outcome.translated} of ${outcome.total} paragraphs. ${outcome.error?.message ?? ''} '
+                  'Turn translation off and on to retry the rest.',
+            );
+          }
+        } on TranslationException catch (e) {
+          if (stale()) return;
+          translated = false;
+          state = state.copyWith(notice: e.message, chooseLanguage: e.kind == TranslationFailure.unknownSource);
+        }
+        state = state.copyWith(translating: false, translateProgress: null);
       }
-      state = state.copyWith(translating: false);
+
+      language ??= await translator.languageOf(doc, original);
+      if (stale()) return;
+
+      // Nothing to replace (cancelled or failed translation): don't interrupt
+      // the sentence being spoken.
+      if (keepPlace &&
+          i == state.section &&
+          state.content != null &&
+          !_contentTranslated &&
+          identical(shown, original) &&
+          language == _language) {
+        state = state.copyWith(loading: false, translated: translated);
+        if (_wantAutoplay && !state.isPlaying) await this.play();
+        _wantAutoplay = false;
+        return;
+      }
+
+      final index = SectionIndex.build(shown);
+      final originalIndex = identical(shown, original) ? index : SectionIndex.build(original);
+
+      // Read the place now, not when the request was made: playback has
+      // moved on while we were translating.
+      final block = keepPlace && i == state.section ? state.cursorBlock : null;
+      var start = sentence;
+      if (block != null) {
+        start = index.firstSentenceAtOrAfterBlock(block) ?? 0;
+      } else if (translated && originalIndex.length > sentence) {
+        // Positions saved against the untranslated text map through its blocks.
+        start = index.firstSentenceAtOrAfterBlock(originalIndex.sentences[sentence].block) ?? 0;
+      }
+      start = index.isEmpty ? 0 : start.clamp(0, index.length - 1);
+
+      final resume = state.isPlaying;
+      _language = language;
+      _rebuildEngine();
+      _originalIndex = originalIndex;
+      _contentTranslated = !identical(shown, original);
+      state = state.copyWith(section: i, content: shown, index: index, cursor: start, translated: translated);
+      // `loading` stays true until the narrator has the new section, so the
+      // media notification is never dropped between chapters.
+      await _narrator.load(shown, index, startAt: start);
+      if (stale()) return;
+      state = state.copyWith(loading: false);
+      _publishMedia();
+      final autoplay = _wantAutoplay || resume;
+      _wantAutoplay = false;
+      if (autoplay) await this.play();
+    } on Object catch (e) {
+      if (stale()) return;
+      _wantAutoplay = false;
+      state = state.copyWith(
+        loading: false,
+        translating: false,
+        translateProgress: null,
+        translated: _contentTranslated,
+        notice: 'Could not open this chapter: $e',
+      );
     }
-    if (token != _openToken) return;
-
-    _language = translated ? Prefs.translateTarget.read(_prefs) : doc.language;
-    _rebuildEngine();
-
-    final index = SectionIndex.build(shown);
-    _originalIndex = translated ? SectionIndex.build(original) : index;
-
-    var start = sentence;
-    if (block != null) start = index.firstSentenceAtOrAfterBlock(block) ?? 0;
-    // Positions saved against the untranslated text map through its blocks.
-    if (block == null && translated && _originalIndex!.length > sentence) {
-      start = index.firstSentenceAtOrAfterBlock(_originalIndex!.sentences[sentence].block) ?? 0;
-    }
-    start = index.isEmpty ? 0 : start.clamp(0, index.length - 1);
-
-    state = state.copyWith(
-      section: i,
-      content: shown,
-      index: index,
-      cursor: start,
-      translated: translated,
-    );
-    // `loading` stays true until the narrator has the new section, so the
-    // media notification is never dropped between chapters.
-    await _narrator.load(shown, index, startAt: start);
-    if (token != _openToken) return;
-    state = state.copyWith(loading: false);
-    _publishMedia();
-    final autoplay = play || _wantAutoplay;
-    _wantAutoplay = false;
-    if (autoplay) await this.play();
   }
 
   // ── Transport ──────────────────────────────────────────────────────────
 
   Future<void> play() async {
+    // Pressed while a chapter is loading: start it when it is ready.
+    if (state.loading) _wantAutoplay = true;
     if (state.index == null) return;
+    final intent = ++_playIntent;
     state = state.copyWith(error: null);
-    await _factory.prepare();
-    await _narrator.play();
+    // Say what is happening at once: nothing is audible yet.
+    if (!state.isPlaying) _setPreparing(true);
+    try {
+      await _factory.prepare();
+      if (intent != _playIntent) return; // Paused meanwhile.
+      await _narrator.play();
+    } finally {
+      if (intent == _playIntent && _narrator.status != NarratorStatus.playing) _setPreparing(false);
+    }
   }
 
   Future<void> pause() async {
+    _playIntent++;
+    _wantAutoplay = false;
+    _heard = false;
+    _setPreparing(false);
     await _narrator.pause();
     await _savePosition();
   }
 
-  Future<void> toggle() => state.isPlaying ? pause() : play();
+  Future<void> toggle() => state.isPlaying || state.preparingAudio ? pause() : play();
 
   Future<void> seekToSentence(int i, {bool play = false}) async {
+    final index = state.index;
+    if (index == null || index.isEmpty) return;
+    if (state.loading && _targetSection != state.section) {
+      // The reader chose a place here while another chapter was loading.
+      _supersede();
+      _wantAutoplay = false;
+      state = state.copyWith(loading: false, translating: false, translateProgress: null);
+    }
+    final seek = ++_seek;
+    final load = _loadToken;
+    // Mark the sentence at once; building an engine can take a moment.
+    ref.read(wordCursorProvider.notifier).set(null);
+    state = state.copyWith(cursor: i.clamp(0, index.length - 1));
     await _factory.prepare();
+    if (seek != _seek || load != _loadToken) return;
     await _narrator.jumpTo(i);
-    if (play && !state.isPlaying) await _narrator.play();
+    if (play && seek == _seek && !state.isPlaying) await this.play();
   }
 
   /// Tap-to-read: start speaking from the sentence containing [offset] in [block].
@@ -440,18 +600,23 @@ class ReadingController extends Notifier<ReadingState> {
     final items = _narrator.itemsFrom(0, count: 1 << 20);
     if (items.isEmpty) return;
     _cancelPrepare = false;
+    // Moving to another chapter keeps preparing; closing the book stops it.
+    final book = _openToken;
+    bool abandoned() => _cancelPrepare || book != _openToken;
     state = state.copyWith(prepareProgress: 0);
     try {
       await _factory.current.renderAhead(
         items,
-        isCancelled: () => _cancelPrepare,
-        onProgress: (done) => state = state.copyWith(prepareProgress: done / items.length),
+        isCancelled: abandoned,
+        onProgress: (done) {
+          if (book == _openToken) state = state.copyWith(prepareProgress: done / items.length);
+        },
       );
-      if (!_cancelPrepare) state = state.copyWith(notice: 'Chapter ready for offline listening.');
+      if (!abandoned()) state = state.copyWith(notice: 'Chapter ready for offline listening.');
     } on SpeechException catch (e) {
-      state = state.copyWith(notice: 'Preparation stopped: ${e.message}');
+      if (book == _openToken) state = state.copyWith(notice: 'Preparation stopped: ${e.message}');
     } finally {
-      state = state.copyWith(prepareProgress: null);
+      if (book == _openToken) state = state.copyWith(prepareProgress: null);
     }
   }
 
@@ -481,10 +646,24 @@ class ReadingController extends Notifier<ReadingState> {
 
   Future<void> setTranslated(bool on) async {
     if (on == state.translated || !state.hasDoc) return;
-    final wasPlaying = state.isPlaying;
-    final block = state.cursorBlock;
+    final section = _currentTarget;
     state = state.copyWith(translated: on);
-    await _loadSection(state.section, block: block ?? 0, play: wasPlaying);
+    await _loadSection(section, keepPlace: true);
+  }
+
+  Future<void> cancelTranslation() => setTranslated(false);
+
+  /// Records what language the open document is written in (null: automatic)
+  /// and applies it.
+  Future<void> setSourceLanguage(String? code) async {
+    final doc = state.doc;
+    if (doc == null) return;
+    // Choosing a language after "which language is this?" means: translate it.
+    final wanted = state.translated || (state.chooseLanguage && code != null);
+    final updated = await _s.library.updateDoc(doc.id, (d) => d.copyWith(sourceLanguage: code));
+    if (updated == null || state.doc?.id != doc.id) return;
+    state = state.copyWith(doc: updated, translated: wanted);
+    await _loadSection(_currentTarget, keepPlace: true);
   }
 
   // ── Events ─────────────────────────────────────────────────────────────
@@ -495,6 +674,8 @@ class ReadingController extends Notifier<ReadingState> {
         ref.read(wordCursorProvider.notifier).set(null);
         state = state.copyWith(cursor: index);
         _saver.run(() => unawaited(_savePosition()));
+      case AudioEvent(:final phase):
+        _onAudio(phase);
       case WordEvent(:final sentence, :final word):
         if (sentence == state.cursor) ref.read(wordCursorProvider.notifier).set(word);
       case StatusEvent(:final status):
@@ -506,6 +687,32 @@ class ReadingController extends Notifier<ReadingState> {
       case ErrorEvent(:final message):
         state = state.copyWith(error: message);
     }
+  }
+
+  void _onAudio(AudioPhase phase) {
+    switch (phase) {
+      case AudioPhase.audible:
+        _heard = true;
+        _setPreparing(false);
+      case AudioPhase.silent:
+        _heard = false;
+        _setPreparing(false);
+      case AudioPhase.preparing:
+        _preparingTimer?.cancel();
+        // Between sentences, a gap too short to notice is not worth showing.
+        if (_heard) {
+          _preparingTimer = Timer(const Duration(milliseconds: 250), () => _setPreparing(true));
+        } else {
+          _setPreparing(true);
+        }
+    }
+  }
+
+  void _setPreparing(bool value) {
+    _preparingTimer?.cancel();
+    if (!ref.mounted || state.preparingAudio == value) return;
+    state = state.copyWith(preparingAudio: value);
+    _publishMedia();
   }
 
   Future<void> _onSectionEnd(FlowDirective flow) async {
@@ -596,7 +803,8 @@ class ReadingController extends Notifier<ReadingState> {
       title: doc?.title ?? '',
       subtitle: state.sectionTitle,
       playing: state.isPlaying,
-      active: doc != null && (state.status != NarratorStatus.idle || state.loading),
+      buffering: state.preparingAudio,
+      active: doc != null && (state.status != NarratorStatus.idle || state.loading || state.preparingAudio),
     );
   }
 

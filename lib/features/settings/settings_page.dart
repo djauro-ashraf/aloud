@@ -159,7 +159,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   String _engineLabel(String name) => switch (name) {
-        'edge' => 'Edge neural (online)',
+        'edge' => 'Microsoft neural (online)',
         'sherpa' => 'Offline neural',
         'pc' => 'PC server',
         _ => 'Device voice',

@@ -15,24 +15,44 @@ This document explains how **Aloud** keeps its Android app identity consistent s
 
 ## Creating a New GitHub Release
 
-1. Update the version in `pubspec.yaml` (for example `version: 0.1.1+2`) and commit your changes to `main`.
-2. Tag the release and push the tag:
+**Once, before the first automated release:** add the four signing secrets under
+*Settings → Secrets and variables → Actions*. The v0.3.0 run failed because they
+were not there. Base64 the existing keystore (`base64 -w0 aloud-release.jks`);
+do not create a new one.
+
+1. Update `version:` in `pubspec.yaml`, run `flutter pub get`, and commit both
+   `pubspec.yaml` and `pubspec.lock`. CI uses `--enforce-lockfile`.
+2. Tag and push:
    ```bash
-   git tag v0.1.1
+   git tag v0.3.1
    git push origin main --tags
    ```
-3. GitHub Actions (`.github/workflows/release.yml`) will automatically:
-   - Run `flutter analyze` and `packages/aloud_core` unit tests
-   - Build a signed release APK using the repository signing secrets
-   - Verify the APK signing certificate fingerprint
-   - Publish a GitHub Release with `aloud-v0.1.1-arm64.apk` and its `.sha256` checksum attached
+3. `.github/workflows/release.yml` then:
+   - runs `flutter analyze`, `flutter test` and the `aloud_core` tests;
+   - refuses a tag that does not match `pubspec.yaml`;
+   - builds the signed arm64 APK and refuses any signing certificate but ours;
+   - checks the APK with `tool/verify_apk.py` (ML Kit survived R8);
+   - builds and checks the universal APK the same way;
+   - on an x86_64 emulator, upgrades from the previous release to that universal
+     APK, starts it, then runs the native integration tests (debug build);
+   - publishes both APKs and their `.sha256` files.
 
-You can also trigger a release manually from the **Actions → Release Android APK → Run workflow** tab on GitHub.
+The emulator cannot run the arm64 file. Before announcing a release, run
+this with your phone connected (it upgrades in place and keeps your library):
+
+```bash
+tool/smoke_test.sh aloud-v0.3.1-arm64.apk
+```
+
+Then check by hand: download a translation model, translate a chapter, open a
+scanned PDF (OCR), and play with each voice engine you use.
 
 ## Building a Signed APK Locally
 
-Because the release keystore and `android/key.properties` are configured locally, running a release build signs with the exact same release identity:
+With `android/key.properties` and the keystore in place, a local release build
+signs with the same identity:
 
 ```powershell
 flutter build apk --release --target-platform android-arm64 --split-per-abi
+python tool/verify_apk.py build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
 ```

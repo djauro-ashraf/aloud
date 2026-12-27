@@ -34,7 +34,7 @@ unit-tested with fake backends.
                                                        │  ▲            │
                               RuleEngine.plan() ◄──────┘  │            ├─ SystemSpeechBackend   (flutter_tts)
                       (rules → TextNormalizer → pauses)   │            └─ ClipSpeechBackend     (just_audio ×2)
-                                                  events  │                   ├─ EdgeSynthesizer   (WebSocket)
+                                                  events  │                   ├─ AzureSynthesizer  (HTTPS)
                                        ReadingController ◄┘                   ├─ SherpaSynthesizer (isolate)
                            (position, auto-advance, sleep,                    └─ PcSynthesizer     (HTTP)
                             translation, media session)                 wrapped by FallbackSpeechBackend
@@ -42,15 +42,44 @@ unit-tested with fake backends.
 
 * **Display text never changes; only speech does.** Rules and normalisation
   produce a `SpeechPlan` per sentence (spoken text, pauses, speed delta, flow).
-* **Cache key = voice + rules fingerprint + spoken text.** Speed is applied at
-  playback, so changing speed never invalidates audio; changing a rule only
-  invalidates sentences it touches. One cache serves every engine and every book.
+* **Cache key = voice + rules fingerprint + spoken text**, plus the noise settings
+  of the offline and PC voices when they differ from the defaults. Speed is
+  applied at playback, so changing speed never invalidates audio. One cache
+  serves every engine and every book; clips being written or played are never
+  evicted.
 * **Gapless playback:** two `AudioPlayer`s alternate; the next clip is already loaded
   while the current one speaks.
 * **Prefetch** synthesises upcoming sentences (default 3) while the current one
   plays; `renderAhead` fills the same cache for a whole chapter ("offline").
-* **Failure policy:** a failing engine falls back to the device voice, is skipped
-  for 60 s after repeated failures, and recovers automatically.
+* **Failure policy:** failures are typed (`SpeechFailure`). Transient ones are
+  retried with bounded backoff; a failing engine falls back to the device voice
+  and is skipped for 60 s after repeated failures. A bad or missing key is not
+  retried until the setting changes.
+* **No partial audio:** an Azure response must pass an MP3 frame check before it
+  is played or cached.
+
+## Playback state
+
+The narrator's status says what is wanted; `AudioEvent` says whether anything can
+be heard. Backends call `onStart` when sound begins, so the UI shows "preparing"
+until then. A pause during preparation holds the clip (`PlayGate`).
+
+## Translation
+
+`TranslationService` resolves the source language (your choice → EPUB/web
+metadata → on-device identification; never a guess that several languages share,
+never "assume English"), then translates only what the cache lacks. A cache entry
+is valid only for the same text fingerprint, languages and provider settings.
+Partial results are kept and marked, never presented as complete. ML Kit model
+state and a two-translator pool live in `aloud_core` behind small interfaces.
+Section loads in `ReadingController` are numbered; only the newest may change the
+reader.
+
+## Release builds
+
+R8 runs only in release builds and can break plugins that rely on reflection.
+`android/app/proguard-rules.pro` keeps ML Kit's constructors, and
+`tool/verify_apk.py` checks each built APK.
 
 ## State
 
@@ -88,10 +117,26 @@ background thread.
   displayed word (`SpokenWordMap` — "42" spoken as "forty two" still marks "42").
   Clip-based engines implement nothing, so they are sentence-level by design.
 * **PDF pages**: the reader speaks cleaned text, so `PdfBlockAligner` finds each
-  block's words in the PDF's own text layer (tolerating removed headers,
-  re-joined hyphenation, page breaks), `PdfGeometry` turns that into rectangles
-  from the engine's per-character bounds, and a `CustomPaint` page overlay draws
-  them. Everything up to the rectangles is pure Dart in `aloud_core`.
+  block's words on the page (tolerating removed headers, re-joined hyphenation,
+  page breaks). The result is stored as a page index, described below, and a
+  `CustomPaint` overlay draws from it.
+
+### The PDF page index
+
+`SectionPageIndex` records, per page, which word of which sentence sits where. It
+is built at import from the text just extracted (or recognised, for scans), saved
+in `library/<id>/pdfindex/`, and rebuilt lazily when missing, damaged or stale
+(its fingerprint covers the section's text, paging and the index version). A tap
+or highlight is then a lookup: no extraction, alignment or file read.
+
+* `PageIndexSession` loads or builds indexes one at a time, visible pages first,
+  keeps a bounded number in memory, and reports each page as unprepared,
+  preparing, ready or failed. A page is ready only when every section on it is.
+* The page view covers a page until it is ready. A failure or timeout is shown
+  as such; the reader may choose to view without tapping.
+* `PdfSession` (one per open PDF) owns that state plus "follow the narrator" and
+  the browsing position, so switching views touches none of it. Both views stay
+  alive; the hidden one does no work.
 
 ### PDF text preparation
 
@@ -123,5 +168,7 @@ opens or closes many chapters word for word (a site watermark) is dropped.
 |---|---|
 | `aloud_core` | `dart test` — sentence splitter, normaliser, rules, PDF clean-up and page matching, word mapping, WAV, batching… |
 | Importers | real EPUB built in memory; real HTML fixtures |
-| Narrator | fake `SpeechBackend` (pause/resume, jumps, rules, errors, fallback) |
+| Narrator | fake `SpeechBackend` (pause/resume, jumps, rules, errors, fallback, audible state) |
+| Clip playback | fake player that behaves like `just_audio` |
+| PDF page index | synthetic pages in `aloud_core`; persistence and rebuild in `test/pdf_indexer_test.dart`; the real engine in `integration_test/` |
 | Widgets | smoke tests for shared widgets and the lock screen |

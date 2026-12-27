@@ -1,15 +1,17 @@
 import 'dart:async';
 
 import 'package:aloud_core/aloud_core.dart';
+import 'package:http/http.dart' as http;
 
 import '../../core/platform/native_bridge.dart';
 import '../../core/prefs.dart';
 import '../../data/repositories/settings_repository.dart';
 import '../../data/storage/app_paths.dart';
 import 'engines/audio_cache.dart';
+import 'engines/azure_speech.dart';
 import 'engines/clip_backend.dart';
-import 'engines/edge_tts.dart';
 import 'engines/fallback_backend.dart';
+import 'engines/just_audio_player.dart';
 import 'engines/pc_server.dart';
 import 'engines/sherpa_engine.dart';
 import 'engines/sherpa_models.dart';
@@ -41,7 +43,7 @@ abstract final class VoiceResolver {
         // No voice chosen or language mismatch: let the OS pick by language.
         return VoiceInfo(engine: EngineKind.system, id: '|${lang ?? ''}', name: 'Device default', locale: lang ?? '');
       case EngineKind.edge:
-        final chosen = EdgeCatalog.byId(Prefs.edgeVoice.read(prefs)) ??
+        final chosen = NeuralVoiceCatalog.byId(Prefs.edgeVoice.read(prefs)) ??
             VoiceInfo(
               engine: EngineKind.edge,
               id: Prefs.edgeVoice.read(prefs),
@@ -49,7 +51,7 @@ abstract final class VoiceResolver {
               locale: Prefs.edgeVoice.read(prefs).split('-').take(2).join('-'),
             );
         if (lang != null && chosen.language != lang) {
-          final alt = EdgeCatalog.defaultFor(lang);
+          final alt = NeuralVoiceCatalog.defaultFor(lang);
           if (alt != null) return alt;
         }
         return chosen;
@@ -81,8 +83,7 @@ final class BackendFactory {
     required this._secrets,
     required this._prefs,
     this.onFallback,
-  })  : models = SherpaModelManager(paths, bridge),
-        edge = EdgeTtsClient();
+  }) : models = SherpaModelManager(paths, bridge);
 
   final AudioCache _cache;
   final SecretsStore _secrets;
@@ -90,13 +91,14 @@ final class BackendFactory {
   final void Function(String reason)? onFallback;
 
   final SherpaModelManager models;
-  final EdgeTtsClient edge;
+
+  /// Shared by the network voices; closed in [dispose].
+  final _http = http.Client();
   final SystemSpeechBackend system = SystemSpeechBackend();
 
   SpeechBackend? _current;
   String? _signature;
   SherpaSynthesizer? _sherpa;
-  PcServerClient? _pc;
 
   /// The backend for the current settings. Call [prepare] first whenever
   /// settings may have changed.
@@ -107,8 +109,11 @@ final class BackendFactory {
     final prefs = _prefs();
     final engine = VoiceResolver.engineOf(prefs);
     final pcToken = engine == EngineKind.pc ? (await _secrets.read(SecretKeys.pcToken)) ?? '' : '';
+    final azure = engine == EngineKind.edge ? await _azureCredentials() : _noAzure;
     final sig = [
       engine.name,
+      azure.key,
+      azure.region,
       Prefs.fallbackToSystem.read(prefs),
       Prefs.cacheLimitMb.read(prefs),
       if (engine == EngineKind.pc) '${Prefs.pcUrl.read(prefs)}|$pcToken',
@@ -124,7 +129,7 @@ final class BackendFactory {
       _current = system;
       return;
     }
-    final primary = _buildClip(engine, prefs, pcToken);
+    final primary = _buildClip(engine, prefs, pcToken, azure);
     _current = Prefs.fallbackToSystem.read(prefs)
         ? FallbackSpeechBackend(
             primary: primary,
@@ -140,15 +145,34 @@ final class BackendFactory {
         : primary;
   }
 
-  ClipSpeechBackend _buildClip(EngineKind engine, Map<String, Object?> prefs, String pcToken) {
+  static const _noAzure = (key: '', region: '');
+
+  Future<({String key, String region})> _azureCredentials() async => (
+        key: (await _secrets.read(SecretKeys.azureSpeech)) ?? '',
+        region: (await _secrets.read(SecretKeys.azureSpeechRegion)) ?? '',
+      );
+
+  AzureSpeechClient _azureClient(({String key, String region}) c) =>
+      AzureSpeechClient(key: c.key, region: c.region, http: _http);
+
+  /// The voices the user's Azure region offers. Throws [SpeechException].
+  Future<List<VoiceInfo>> fetchNeuralVoices() async => _azureClient(await _azureCredentials()).fetchVoices();
+
+  ClipSpeechBackend _buildClip(
+    EngineKind engine,
+    Map<String, Object?> prefs,
+    String pcToken,
+    ({String key, String region}) azure,
+  ) {
     final limit = Prefs.cacheLimitMb.read(prefs) * 1024 * 1024;
     switch (engine) {
       case EngineKind.edge:
         return ClipSpeechBackend(
           kind: EngineKind.edge,
-          synthesizer: EdgeSynthesizer(edge),
+          synthesizer: AzureSynthesizer(_azureClient(azure)),
           cache: _cache,
           cacheLimitBytes: limit,
+          newPlayer: JustAudioClipPlayer.new,
         );
       case EngineKind.sherpa:
         _sherpa ??= SherpaSynthesizer(
@@ -162,19 +186,20 @@ final class BackendFactory {
           synthesizer: _sherpa!,
           cache: _cache,
           cacheLimitBytes: limit,
+          newPlayer: JustAudioClipPlayer.new,
         );
       case EngineKind.pc:
-        _pc?.close();
-        _pc = PcServerClient(baseUrl: Prefs.pcUrl.read(prefs), token: pcToken);
         return ClipSpeechBackend(
           kind: EngineKind.pc,
           synthesizer: PcSynthesizer(
-            _pc!,
+            // The shared client: a preview must not close the one in use.
+            PcServerClient(baseUrl: Prefs.pcUrl.read(prefs), token: pcToken, client: _http),
             noise: () => Prefs.sherpaNoise.read(_prefs()),
             noiseW: () => Prefs.sherpaNoiseW.read(_prefs()),
           ),
           cache: _cache,
           cacheLimitBytes: limit,
+          newPlayer: JustAudioClipPlayer.new,
         );
       case EngineKind.system:
         throw ArgumentError('System voice is not a clip engine.');
@@ -194,7 +219,8 @@ final class BackendFactory {
       backend = system;
     } else {
       final token = voice.engine == EngineKind.pc ? (await _secrets.read(SecretKeys.pcToken)) ?? '' : '';
-      backend = _buildClip(voice.engine, _prefs(), token);
+      final azure = voice.engine == EngineKind.edge ? await _azureCredentials() : _noAzure;
+      backend = _buildClip(voice.engine, _prefs(), token, azure);
     }
     _previewing = backend;
     try {
@@ -217,7 +243,7 @@ final class BackendFactory {
   Future<void> dispose() async {
     await _current?.dispose();
     await _sherpa?.dispose();
-    _pc?.close();
+    _http.close();
     await system.dispose();
   }
 }

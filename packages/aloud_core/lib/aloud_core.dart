@@ -5,9 +5,14 @@
 /// can be unit-tested on any machine.
 library;
 
+export 'src/audio/mp3_check.dart';
 export 'src/audio/wav_codec.dart';
 export 'src/library/library_logic.dart';
 export 'src/pdf/page_box.dart';
+export 'src/pdf/page_coverage.dart';
+export 'src/pdf/page_index.dart';
+export 'src/pdf/page_index_session.dart';
+export 'src/pdf/page_words.dart';
 export 'src/pdf/pdf_cleanup.dart';
 export 'src/pdf/pdf_placement.dart';
 export 'src/pdf/pdf_section_map.dart';
@@ -27,8 +32,17 @@ export 'src/text/sentence_splitter.dart';
 export 'src/text/text_normalizer.dart';
 export 'src/text/word_tokens.dart';
 export 'src/translate/batching.dart';
+export 'src/translate/language_resolution.dart';
 export 'src/translate/languages.dart';
+export 'src/translate/model_store.dart';
+export 'src/translate/section_translation.dart';
+export 'src/translate/translation_cache.dart';
+export 'src/translate/translation_exception.dart';
+export 'src/translate/translator_pool.dart';
 export 'src/tts/sherpa_catalog.dart';
+export 'src/tts/speech_failure.dart';
 export 'src/tts/ssml.dart';
 export 'src/tts/voice.dart';
+export 'src/util/cancel_token.dart';
+export 'src/util/play_gate.dart';
 export 'src/web/web_text_polisher.dart';

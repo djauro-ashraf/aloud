@@ -12,6 +12,7 @@ import 'speech_backend.dart';
 final class SystemSpeechBackend implements SpeechBackend, SpokenOffsetSource {
   SystemSpeechBackend() {
     _tts
+      ..setStartHandler(_started)
       ..setCompletionHandler(() => _finish(SpeakOutcome.completed))
       ..setCancelHandler(() => _finish(SpeakOutcome.cancelled))
       ..setErrorHandler((Object? message) => _fail('$message'))
@@ -21,6 +22,8 @@ final class SystemSpeechBackend implements SpeechBackend, SpokenOffsetSource {
   final FlutterTts _tts = FlutterTts();
   final _offsets = StreamController<int>.broadcast();
   Completer<SpeakOutcome>? _current;
+  void Function()? _onStart;
+  int _epoch = 0;
   String? _appliedVoice;
   bool _disposed = false;
 
@@ -37,7 +40,14 @@ final class SystemSpeechBackend implements SpeechBackend, SpokenOffsetSource {
 
   /// The OS reports the start of every word. Late events from an utterance
   /// that was just stopped are ignored.
+  /// Sound has begun. Some engines report only word progress, not a start.
+  void _started() {
+    _onStart?.call();
+    _onStart = null;
+  }
+
   void _onProgress(String text, int start, int end, String word) {
+    if (_current != null) _started();
     if (_current != null && !_offsets.isClosed) _offsets.add(start);
   }
 
@@ -65,19 +75,26 @@ final class SystemSpeechBackend implements SpeechBackend, SpokenOffsetSource {
   static double rateFor(double speed) => (speed * 0.5).clamp(0.05, 1.0);
 
   @override
-  Future<SpeakOutcome> speak(SpeechItem item, {required double speed}) async {
+  Future<SpeakOutcome> speak(SpeechItem item, {required double speed, void Function()? onStart}) async {
     if (_disposed) return SpeakOutcome.cancelled;
+    final epoch = _epoch;
     await _applyVoice(item.voice);
     await _tts.setSpeechRate(rateFor(speed));
+    // Paused or stopped while the voice was being set up: say nothing.
+    if (epoch != _epoch) return SpeakOutcome.cancelled;
     final done = Completer<SpeakOutcome>();
     _current = done;
+    _onStart = onStart;
     try {
       final res = await _tts.speak(item.text);
       // Some engines answer 0 when they refuse the request.
       if (res == 0) throw const SpeechException('The device voice refused to speak.');
       return await done.future;
     } finally {
-      if (identical(_current, done)) _current = null;
+      if (identical(_current, done)) {
+        _current = null;
+        _onStart = null;
+      }
     }
   }
 
@@ -102,6 +119,7 @@ final class SystemSpeechBackend implements SpeechBackend, SpokenOffsetSource {
 
   @override
   Future<void> stop() async {
+    _epoch++;
     _finish(SpeakOutcome.cancelled);
     await _tts.stop();
   }

@@ -7,12 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. v0.1.0; leave empty to use v<pubspec version>)'
+        description: 'Existing tag to build (e.g. v0.3.1); leave empty to release the current branch as v<pubspec version>'
         required: false
         default: ''
 
 permissions:
   contents: write
+
+env:
+  # Pinned so a new Flutter release cannot change what we ship unnoticed.
+  FLUTTER_VERSION: '3.50.4'
+  # The key every published APK must be signed with (docs/RELEASING.md).
+  CERT_SHA256: 'c3ee409c73793c57bd3fd148f0c85b99d90139e9afdef99781214387de7d2017'
 
 jobs:
   build_and_release:
@@ -23,6 +29,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
           fetch-depth: 0
 
       - name: Set up Java 17
@@ -34,17 +41,19 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: 'stable'
           cache: true
 
       - name: Install dependencies
         run: |
-          flutter pub get
+          flutter pub get --enforce-lockfile
           cd packages/aloud_core && dart pub get
 
       - name: Analyze & run tests
         run: |
           flutter analyze
+          flutter test
           cd packages/aloud_core && dart test
 
       - name: Configure Android release signing
@@ -95,6 +104,12 @@ jobs:
             BUILD_NUMBER="$RUN_NUM"
           fi
 
+          if [ "$VERSION_NAME" != "$PUBSPEC_NAME" ]; then
+            echo "::error::Tag $TAG does not match version $PUBSPEC_NAME in pubspec.yaml."
+            exit 1
+          fi
+
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
           echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
@@ -119,16 +134,67 @@ jobs:
             exit 1
           fi
 
-          CERT_SHA256=$("$APKSIGNER" verify --print-certs "$APK_NAME" | grep 'SHA-256 digest:' | head -n1 | awk '{print $NF}')
-          echo "Signing certificate SHA-256: $CERT_SHA256"
-          if [ -z "$CERT_SHA256" ]; then
-            echo "::error::Failed to verify APK signing certificate."
+          ACTUAL_CERT=$("$APKSIGNER" verify --print-certs "$APK_NAME" | grep 'SHA-256 digest:' | head -n1 | awk '{print $NF}')
+          echo "Signing certificate SHA-256: $ACTUAL_CERT"
+          if [ "$ACTUAL_CERT" != "$CERT_SHA256" ]; then
+            echo "::error::APK is not signed with the Aloud release key (got '$ACTUAL_CERT')."
             exit 1
           fi
 
+          python3 tool/verify_apk.py "$APK_NAME"
+
           sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
-          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=$ACTUAL_CERT" >> "$GITHUB_OUTPUT"
+
+      # All ABIs: published next to the arm64 file, and the exact APK the
+      # emulator tests (and that the next release's upgrade test starts from).
+      - name: Build and check the universal APK
+        id: universal
+        run: |
+          flutter build apk --release \
+            --build-name="${{ steps.version.outputs.version_name }}" \
+            --build-number="${{ steps.version.outputs.build_number }}" \
+            --dart-define="APP_VERSION=${{ steps.version.outputs.version_name }}"
+          APK_NAME="aloud-${{ steps.version.outputs.tag }}-universal.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$APK_NAME"
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n1)
+          ACTUAL_CERT=$("$APKSIGNER" verify --print-certs "$APK_NAME" | grep 'SHA-256 digest:' | head -n1 | awk '{print $NF}')
+          if [ "$ACTUAL_CERT" != "$CERT_SHA256" ]; then
+            echo "::error::The universal APK is not signed with the Aloud release key."
+            exit 1
+          fi
+          python3 tool/verify_apk.py "$APK_NAME"
+          sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the previous release for the upgrade test
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PREVIOUS=$(gh release list --exclude-drafts --exclude-pre-releases --limit 10 --json tagName --jq '.[].tagName' \
+            | grep -vx "${{ steps.version.outputs.tag }}" | head -n1 || true)
+          if [ -n "$PREVIOUS" ]; then
+            gh release download "$PREVIOUS" --pattern '*universal.apk' --output previous.apk \
+              || echo "::warning::$PREVIOUS has no universal APK; skipping the upgrade test."
+          fi
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+
+      - name: Release smoke test and native integration tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disk-size: 4096M
+          script: |
+            tool/smoke_test.sh ${{ steps.universal.outputs.apk_name }} $(test -f previous.apk && echo previous.apk)
+            adb uninstall dev.aloud.aloud
+            flutter test integration_test
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
@@ -137,6 +203,8 @@ jobs:
           path: |
             ${{ steps.assets.outputs.apk_name }}
             ${{ steps.assets.outputs.apk_name }}.sha256
+            ${{ steps.universal.outputs.apk_name }}
+            ${{ steps.universal.outputs.apk_name }}.sha256
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -147,6 +215,8 @@ jobs:
           files: |
             ${{ steps.assets.outputs.apk_name }}
             ${{ steps.assets.outputs.apk_name }}.sha256
+            ${{ steps.universal.outputs.apk_name }}
+            ${{ steps.universal.outputs.apk_name }}.sha256
           body: |
             ### Aloud Android Release (`${{ steps.version.outputs.version_name }}`, build `${{ steps.version.outputs.build_number }}`)
 
@@ -156,7 +226,7 @@ jobs:
             - **APK:** `${{ steps.assets.outputs.apk_name }}`
             - **Target Architecture:** `arm64-v8a`
             - **Signing Certificate (SHA-256):** `${{ steps.assets.outputs.cert_sha256 }}`
-            - **Commit:** `${{ github.sha }}`
+            - **Commit:** `${{ steps.version.outputs.commit }}`
 
             #### Install or Update on Android
             1. Download `${{ steps.assets.outputs.apk_name }}` on your phone.

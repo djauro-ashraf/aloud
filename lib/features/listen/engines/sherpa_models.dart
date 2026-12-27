@@ -9,13 +9,6 @@ import '../../../core/platform/native_bridge.dart';
 import '../../../data/storage/app_paths.dart';
 import 'speech_backend.dart';
 
-/// Cooperative cancellation for long operations.
-final class CancelToken {
-  bool _cancelled = false;
-  bool get isCancelled => _cancelled;
-  void cancel() => _cancelled = true;
-}
-
 /// Downloads, validates and removes offline voice models.
 ///
 /// Install is crash-safe: everything happens in a temp folder that is renamed

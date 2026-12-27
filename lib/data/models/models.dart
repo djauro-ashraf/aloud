@@ -39,6 +39,7 @@ final class Doc {
     this.sourceUrl,
     this.nextUrl,
     this.language,
+    this.sourceLanguage,
     this.sourceFile,
     this.hasCover = false,
     this.sectionSentences = const [],
@@ -72,6 +73,10 @@ final class Doc {
   /// BCP-47 base code of the text, when known.
   final String? language;
 
+  /// The language the user says the text is in; overrides [language] and
+  /// identification. Null means automatic.
+  final String? sourceLanguage;
+
   /// File name of the original inside the document folder.
   final String? sourceFile;
   final bool hasCover;
@@ -103,6 +108,7 @@ final class Doc {
     String? nextUrl,
     bool clearNextUrl = false,
     String? language,
+    Object? sourceLanguage = _keep,
     bool? hasCover,
     List<int>? sectionSentences,
     int? textVersion,
@@ -125,6 +131,7 @@ final class Doc {
         sourceUrl: sourceUrl ?? this.sourceUrl,
         nextUrl: clearNextUrl ? null : (nextUrl ?? this.nextUrl),
         language: language ?? this.language,
+        sourceLanguage: identical(sourceLanguage, _keep) ? this.sourceLanguage : sourceLanguage as String?,
         hasCover: hasCover ?? this.hasCover,
         sectionSentences: sectionSentences ?? this.sectionSentences,
         textVersion: textVersion ?? this.textVersion,
@@ -149,6 +156,7 @@ final class Doc {
         if (sourceUrl != null) 'sourceUrl': sourceUrl,
         if (nextUrl != null) 'nextUrl': nextUrl,
         if (language != null) 'language': language,
+        if (sourceLanguage != null) 'sourceLanguage': sourceLanguage,
         if (sourceFile != null) 'sourceFile': sourceFile,
         'hasCover': hasCover,
         'sectionSentences': sectionSentences,
@@ -172,6 +180,7 @@ final class Doc {
         sourceUrl: m['sourceUrl'] as String?,
         nextUrl: m['nextUrl'] as String?,
         language: m['language'] as String?,
+        sourceLanguage: m['sourceLanguage'] as String?,
         sourceFile: m['sourceFile'] as String?,
         hasCover: (m['hasCover'] as bool?) ?? false,
         sectionSentences: [

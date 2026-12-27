@@ -13,6 +13,8 @@ final class ParsedBook {
     this.images = const {},
     this.cover,
     this.pageCount = 0,
+    this.pageWords,
+    this.recognised = false,
   });
 
   final String title;
@@ -24,6 +26,13 @@ final class ParsedBook {
   final Map<String, Uint8List> images;
   final Uint8List? cover;
   final int pageCount;
+
+  /// For PDFs, where every word sits on every page, from the same extraction
+  /// (or text recognition) that produced [sections].
+  final List<PageWords>? pageWords;
+
+  /// The words came from text recognition and cannot be read from the file.
+  final bool recognised;
 }
 
 /// Decodes bytes of unknown text encoding.

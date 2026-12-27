@@ -7,7 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../../app/core_providers.dart';
 import '../../../core/prefs.dart';
 import '../../../core/ui/widgets.dart';
-import '../engines/edge_tts.dart';
+import '../../../data/repositories/settings_repository.dart';
+import '../engines/azure_speech.dart';
 import '../engines/speech_backend.dart';
 import 'voices_offline_pc.dart';
 
@@ -29,7 +30,7 @@ class VoicesPage extends ConsumerWidget {
 
   static const _blurbs = {
     EngineKind.system: 'Your phone’s built-in voices. Instant and fully offline.',
-    EngineKind.edge: 'Very natural neural voices. Needs internet; audio is cached so re-listening is free.',
+    EngineKind.edge: 'Very natural neural voices from Azure Speech, using your own key (free tier: 500,000 characters a month). Needs internet; audio is cached, so re-listening costs nothing.',
     EngineKind.sherpa: 'Natural neural voices that run on your phone. Download once, then use offline.',
     EngineKind.pc: 'Highest quality: voices rendered on your own computer over Wi-Fi.',
   };
@@ -49,7 +50,7 @@ class VoicesPage extends ConsumerWidget {
                 showSelectedIcon: false,
                 segments: const [
                   ButtonSegment(value: EngineKind.system, label: Text('Device'), icon: Icon(Icons.smartphone)),
-                  ButtonSegment(value: EngineKind.edge, label: Text('Edge'), icon: Icon(Icons.cloud_outlined)),
+                  ButtonSegment(value: EngineKind.edge, label: Text('Azure'), icon: Icon(Icons.cloud_outlined)),
                   ButtonSegment(value: EngineKind.sherpa, label: Text('Offline'), icon: Icon(Icons.download_done)),
                   ButtonSegment(value: EngineKind.pc, label: Text('PC'), icon: Icon(Icons.computer)),
                 ],
@@ -149,7 +150,7 @@ class _DeviceVoicesState extends ConsumerState<_DeviceVoices> {
   }
 }
 
-// ── Edge ──────────────────────────────────────────────────────────────────
+// ── Azure ─────────────────────────────────────────────────────────────────
 
 class _EdgeVoices extends ConsumerStatefulWidget {
   const _EdgeVoices();
@@ -159,22 +160,52 @@ class _EdgeVoices extends ConsumerStatefulWidget {
 }
 
 class _EdgeVoicesState extends ConsumerState<_EdgeVoices> {
-  List<VoiceInfo> _voices = EdgeCatalog.voices;
+  List<VoiceInfo> _voices = NeuralVoiceCatalog.voices;
+  final _key = TextEditingController();
+  final _region = TextEditingController();
   bool _loading = false;
   String _filter = '';
 
+  @override
+  void initState() {
+    super.initState();
+    final secrets = ref.read(servicesProvider).secrets;
+    for (final (controller, name) in [(_key, SecretKeys.azureSpeech), (_region, SecretKeys.azureSpeechRegion)]) {
+      unawaited(secrets.read(name).then((v) {
+        if (mounted && v != null && controller.text.isEmpty) controller.text = v;
+      }));
+    }
+  }
+
+  @override
+  void dispose() {
+    _key.dispose();
+    _region.dispose();
+    super.dispose();
+  }
+
+  Widget _credential(TextEditingController controller, String name, String label, {bool secret = false}) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        child: TextField(
+          controller: controller,
+          obscureText: secret,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: InputDecoration(labelText: label),
+          onChanged: (v) => ref.read(servicesProvider).secrets.write(name, v.trim()),
+        ),
+      );
+
   Future<void> _refresh() async {
     setState(() => _loading = true);
-    final live = await ref.read(backendFactoryProvider).edge.fetchVoices();
-    if (!mounted) return;
-    setState(() {
-      _loading = false;
-      if (live != null && live.isNotEmpty) {
-        _voices = live;
-      } else {
-        context.snack('Could not load the full list. Showing the built-in voices.');
-      }
-    });
+    try {
+      final live = await ref.read(backendFactoryProvider).fetchNeuralVoices();
+      if (mounted && live.isNotEmpty) setState(() => _voices = live);
+    } on SpeechException catch (e) {
+      if (mounted) context.snack('${e.message} Showing the built-in voices.');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   @override
@@ -187,6 +218,8 @@ class _EdgeVoicesState extends ConsumerState<_EdgeVoices> {
     ];
     return Column(
       children: [
+        _credential(_key, SecretKeys.azureSpeech, 'Azure Speech key', secret: true),
+        _credential(_region, SecretKeys.azureSpeechRegion, 'Region (e.g. westeurope)'),
         Padding(
           padding: const EdgeInsets.all(16),
           child: Row(

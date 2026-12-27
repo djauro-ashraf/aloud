@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/prefs.dart';
 import '../data/models/models.dart';
 import '../features/listen/backend_factory.dart';
+import '../features/translate/mlkit_translation.dart';
+import '../features/translate/translation_factory.dart';
 import '../features/translate/translation_service.dart';
 import 'services.dart';
 
@@ -88,7 +90,22 @@ final backendFactoryProvider = Provider<BackendFactory>((ref) {
   return factory;
 });
 
+/// ML Kit objects (models, translators, identifier) for this vault.
+final onDeviceTranslationProvider = Provider<OnDeviceTranslation>((ref) {
+  final engine = OnDeviceTranslation();
+  ref.onDispose(engine.dispose);
+  return engine;
+});
+
 final translationServiceProvider = Provider<TranslationService>((ref) {
   final s = ref.watch(servicesProvider);
-  return TranslationService(paths: s.paths, secrets: s.secrets, prefs: () => ref.read(settingsProvider));
+  final onDevice = ref.watch(onDeviceTranslationProvider);
+  final backends = AppTranslationBackends(secrets: s.secrets, onDevice: onDevice);
+  ref.onDispose(backends.close);
+  return TranslationService(
+    paths: s.paths,
+    prefs: () => ref.read(settingsProvider),
+    backends: backends,
+    identification: onDevice,
+  );
 });

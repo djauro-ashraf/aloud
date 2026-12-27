@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:aloud_core/aloud_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -301,4 +304,41 @@ Future<void> showListenSheet(BuildContext context) {
       },
     ),
   );
+}
+
+/// Lets the user say what language the open document is written in, when the
+/// document doesn't declare it or declares it wrongly.
+Future<void> showSourceLanguageSheet(BuildContext context) => showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (_) => const FractionallySizedBox(heightFactor: 0.8, child: _SourceLanguageList()),
+    );
+
+class _SourceLanguageList extends ConsumerWidget {
+  const _SourceLanguageList();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final chosen = ref.watch(readingProvider.select((s) => s.doc?.sourceLanguage));
+    final options = <(String?, String)>[
+      (null, 'Automatic'),
+      for (final l in Languages.sources) (l.code, l.name),
+    ];
+    return ListView.builder(
+      itemCount: options.length,
+      itemBuilder: (context, i) {
+        final (code, name) = options[i];
+        return ListTile(
+          selected: code == chosen,
+          leading: Icon(code == chosen ? Icons.check_circle : Icons.radio_button_unchecked),
+          title: Text(name),
+          onTap: () {
+            unawaited(ref.read(readingProvider.notifier).setSourceLanguage(code));
+            Navigator.of(context).pop();
+          },
+        );
+      },
+    );
+  }
 }

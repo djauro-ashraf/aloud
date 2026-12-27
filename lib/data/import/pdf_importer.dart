@@ -8,6 +8,7 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 
+import '../pdf/pdf_extract.dart';
 import 'import_exception.dart';
 import 'text_importer.dart';
 
@@ -20,14 +21,24 @@ final class OcrService {
 
   final TextRecognitionScript script;
 
-  Future<List<String>> recognizePage(PdfPage page, Directory tmp) async {
+  /// The page's lines of text, and where each word of them is on the page.
+  Future<({List<String> lines, PageWords words})> recognizePage(PdfPage page, Directory tmp) async {
     // ~1800px on the long edge is the sweet spot for accuracy vs. speed.
     final scale = 1800 / (page.width > page.height ? page.width : page.height);
     final image = await page.render(
       fullWidth: page.width * scale,
       fullHeight: page.height * scale,
     );
-    if (image == null) return const [];
+    final nothing = (lines: const <String>[], words: PageWords.empty);
+    if (image == null) return nothing;
+    final size = ui.Size(image.width.toDouble(), image.height.toDouble());
+    // Recognition reports pixels of the rendered page; highlights and taps
+    // work in the page's own coordinates.
+    PageBox onPage(ui.Rect r) {
+      final b = r.toPdfRect(page: page, scaledPageSize: size);
+      return PageBox(b.left, b.top, b.right, b.bottom);
+    }
+
     final recognizer = TextRecognizer(script: script);
     final file = File(p.join(tmp.path, 'ocr_${page.pageNumber}.png'));
     try {
@@ -36,10 +47,15 @@ final class OcrService {
       final decoded = await completer.future;
       final png = await decoded.toByteData(format: ui.ImageByteFormat.png);
       decoded.dispose();
-      if (png == null) return const [];
+      if (png == null) return nothing;
       await file.writeAsBytes(png.buffer.asUint8List());
       final result = await recognizer.processImage(InputImage.fromFilePath(file.path));
-      return result.text.split(RegExp(r'\r?\n'));
+      final words = PageWords.fromOcr([
+        for (final block in result.blocks)
+          for (final line in block.lines)
+            (text: line.text, elements: [for (final e in line.elements) (text: e.text, box: onPage(e.boundingBox))]),
+      ]);
+      return (lines: result.text.split(RegExp(r'\r?\n')), words: words);
     } finally {
       image.dispose();
       await recognizer.close();
@@ -76,6 +92,7 @@ final class PdfImporter {
       if (total == 0) throw const ImportException('This PDF has no pages.');
 
       final pages = <List<String>>[];
+      final words = <PageWords>[];
       var empty = 0;
       for (var i = 0; i < total; i++) {
         if (isCancelled?.call() ?? false) throw const ImportException('Import cancelled.');
@@ -83,6 +100,7 @@ final class PdfImporter {
         final text = raw?.fullText ?? '';
         if (text.trim().length < 10) empty++;
         pages.add(text.split(RegExp(r'\r?\n')));
+        words.add(raw == null ? PageWords.empty : pageWordsOf(raw));
         onProgress?.call((i + 1) / total * 0.4, 'Reading page ${i + 1} of $total');
       }
 
@@ -93,9 +111,12 @@ final class PdfImporter {
           throw const ImportException('This PDF is a scan without a text layer. Enable OCR to read it.');
         }
         pages.clear();
+        words.clear();
         for (var i = 0; i < total; i++) {
           if (isCancelled?.call() ?? false) throw const ImportException('Import cancelled.');
-          pages.add(await ocr.recognizePage(doc.pages[i], tmp));
+          final page = await ocr.recognizePage(doc.pages[i], tmp);
+          pages.add(page.lines);
+          words.add(page.words);
           onProgress?.call(0.4 + (i + 1) / total * 0.5, 'Recognising text on page ${i + 1} of $total');
         }
       }
@@ -115,6 +136,8 @@ final class PdfImporter {
         sections: sections,
         language: Languages.detect(cleaned.paragraphs.take(30).map((e) => e.text).join(' ')),
         pageCount: total,
+        pageWords: words,
+        recognised: scanned,
       );
     } finally {
       await doc.dispose();

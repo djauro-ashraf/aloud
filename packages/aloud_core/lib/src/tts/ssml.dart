@@ -1,4 +1,4 @@
-/// Builds SSML for the Edge neural endpoint.
+/// Builds SSML for Microsoft neural voices.
 abstract final class SsmlBuilder {
   /// `en-US-JennyNeural` → `en-US`.
   static String localeOfVoice(String voice) {
@@ -13,7 +13,7 @@ abstract final class SsmlBuilder {
       .replaceAll('"', '&quot;')
       .replaceAll("'", '&apos;');
 
-  /// Edge rejects control characters; strip them before escaping.
+  /// The service rejects control characters; strip them before escaping.
   static String _clean(String s) => s.replaceAll(RegExp(r'[\u0000-\u0008\u000B\u000C\u000E-\u001F]'), ' ');
 
   static String _signed(int v, String unit) => '${v >= 0 ? '+' : ''}$v$unit';

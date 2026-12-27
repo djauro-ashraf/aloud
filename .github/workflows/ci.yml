@@ -10,29 +10,65 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Pinned so a new Flutter release cannot change what we ship unnoticed.
+  FLUTTER_VERSION: '3.50.4'
+
 jobs:
   verify:
     name: Analyze & Test
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: 'stable'
           cache: true
 
       - name: Install dependencies
         run: |
-          flutter pub get
+          flutter pub get --enforce-lockfile
           cd packages/aloud_core && dart pub get
 
-      - name: Analyze code
+      - name: Analyze
         run: flutter analyze
 
-      - name: Run unit & domain tests
+      - name: Domain tests
+        run: cd packages/aloud_core && dart test
+
+      - name: App tests
+        run: flutter test
+
+  release-build:
+    name: Release build check (R8)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: true
+
+      - run: flutter pub get --enforce-lockfile
+
+      # A throwaway key: this APK is only inspected, never published.
+      - name: Build a release APK with a temporary key
         run: |
-          cd packages/aloud_core && dart test
+          keytool -genkeypair -keystore android/app/ci.jks -storepass ci-only-pass -keypass ci-only-pass \
+            -alias ci -keyalg RSA -keysize 2048 -validity 2 -dname "CN=CI"
+          printf 'storePassword=ci-only-pass\nkeyPassword=ci-only-pass\nkeyAlias=ci\nstoreFile=ci.jks\n' > android/key.properties
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+
+      - name: Check ML Kit survived R8
+        run: python3 tool/verify_apk.py build/app/outputs/flutter-apk/app-arm64-v8a-release.apk

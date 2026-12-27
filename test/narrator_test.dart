@@ -8,7 +8,15 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// Scriptable backend: records spoken text, completes after [speakFor].
 class FakeBackend implements SpeechBackend {
-  FakeBackend({this.inPlace = true, this.speakFor = const Duration(milliseconds: 5), this.kind = EngineKind.edge});
+  FakeBackend({
+    this.inPlace = true,
+    this.speakFor = const Duration(milliseconds: 5),
+    this.kind = EngineKind.edge,
+    this.startsAfter = Duration.zero,
+  });
+
+  /// How long "synthesis" takes before sound starts.
+  final Duration startsAfter;
 
   final bool inPlace;
   final Duration speakFor;
@@ -32,13 +40,20 @@ class FakeBackend implements SpeechBackend {
   Future<void> renderAhead(List<SpeechItem> items, {void Function(int done)? onProgress, bool Function()? isCancelled}) async {}
 
   @override
-  Future<SpeakOutcome> speak(SpeechItem item, {required double speed}) async {
+  Future<SpeakOutcome> speak(SpeechItem item, {required double speed, void Function()? onStart}) async {
     final f = failWith;
     if (f != null) throw f;
     spoken.add(item.text);
     speeds.add(speed);
     final c = _c = Completer<SpeakOutcome>();
-    Timer(speakFor, () => _tick(c));
+    if (startsAfter == Duration.zero) {
+      onStart?.call();
+    } else {
+      Timer(startsAfter, () {
+        if (!c.isCompleted) onStart?.call();
+      });
+    }
+    Timer(startsAfter + speakFor, () => _tick(c));
     return c.future;
   }
 
@@ -79,8 +94,8 @@ class WordReportingBackend extends FakeBackend implements SpokenOffsetSource {
   Stream<int> get spokenOffsets => _offsets.stream;
 
   @override
-  Future<SpeakOutcome> speak(SpeechItem item, {required double speed}) {
-    final done = super.speak(item, speed: speed);
+  Future<SpeakOutcome> speak(SpeechItem item, {required double speed, void Function()? onStart}) {
+    final done = super.speak(item, speed: speed, onStart: onStart);
     scheduleMicrotask(() {
       for (final m in RegExp(r'\S+').allMatches(item.text)) {
         _offsets.add(m.start);
@@ -344,4 +359,75 @@ void main() {
       expect(primary.spoken, ['d']);
     });
   });
+
+  test('when two section loads overlap, the newer one wins', () async {
+    final backend = SlowStopBackend();
+    final old = section(['The old chapter.']);
+    final fresh = section(['The new chapter.']);
+    final narrator = make(backend, old);
+    final first = narrator.load(old, SectionIndex.build(old));
+    final second = narrator.load(fresh, SectionIndex.build(fresh));
+    // Let the newer load's stop() finish before the older one's.
+    backend.gates[1].complete();
+    await second;
+    backend.gates[0].complete();
+    await first;
+    unawaited(narrator.play());
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(backend.spoken.first, 'The new chapter.');
+  });
+
+  test('does not claim to be audible before sound starts', () async {
+    final backend = FakeBackend(startsAfter: const Duration(milliseconds: 40), speakFor: const Duration(seconds: 1));
+    final chapter = section(['Only one sentence here.']);
+    final narrator = make(backend, chapter);
+    await narrator.load(chapter, SectionIndex.build(chapter));
+    final phases = <AudioPhase>[];
+    final sub = narrator.events.listen((e) {
+      if (e is AudioEvent) phases.add(e.phase);
+    });
+    await narrator.play();
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(narrator.status, NarratorStatus.playing);
+    expect(phases, [AudioPhase.preparing]);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(phases, [AudioPhase.preparing, AudioPhase.audible]);
+    await narrator.pause();
+    await Future<void>.delayed(Duration.zero);
+    expect(phases.last, AudioPhase.silent);
+    await sub.cancel();
+    await narrator.stop();
+  });
+
+  test('of two quick choices, the later sentence wins', () async {
+    final backend = SlowStopBackend();
+    final chapter = section(['One. Two. Three. Four.']);
+    final narrator = make(backend, chapter);
+    backend.gates.addAll([Completer<void>(), Completer<void>()]); // let load() through
+    await narrator.load(chapter, SectionIndex.build(chapter));
+    backend.gates.clear();
+    final first = narrator.jumpTo(1);
+    final second = narrator.jumpTo(3);
+    backend.gates[1].complete();
+    await second;
+    backend.gates[0].complete();
+    await first;
+    expect(narrator.cursor, 3);
+  });
+}
+
+/// stop() completes only when the test says so.
+class SlowStopBackend extends FakeBackend {
+  final gates = <Completer<void>>[];
+
+  @override
+  Future<void> stop() async {
+    // Only the two overlapping loads are held back.
+    if (gates.length < 2) {
+      final gate = Completer<void>();
+      gates.add(gate);
+      await gate.future;
+    }
+    await super.stop();
+  }
 }

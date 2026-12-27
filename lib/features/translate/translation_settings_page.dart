@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:aloud_core/aloud_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,7 +8,8 @@ import '../../app/core_providers.dart';
 import '../../core/prefs.dart';
 import '../../core/ui/widgets.dart';
 import '../../data/repositories/settings_repository.dart';
-import 'translation_providers.dart';
+import 'mlkit_translation.dart';
+import 'translation_factory.dart';
 
 /// Choose the target language and provider, and store API keys securely.
 class TranslationSettingsPage extends ConsumerStatefulWidget {
@@ -18,7 +21,6 @@ class TranslationSettingsPage extends ConsumerStatefulWidget {
 
 class _TranslationSettingsPageState extends ConsumerState<TranslationSettingsPage> {
   final _controllers = <String, TextEditingController>{};
-  bool _downloading = false;
 
   TextEditingController _controllerFor(String key) {
     return _controllers.putIfAbsent(key, () {
@@ -36,18 +38,6 @@ class _TranslationSettingsPageState extends ConsumerState<TranslationSettingsPag
       c.dispose();
     }
     super.dispose();
-  }
-
-  Future<void> _downloadModel(String lang) async {
-    setState(() => _downloading = true);
-    try {
-      final ok = await MlKitProvider.download(lang);
-      if (mounted) context.snack(ok ? 'Model for ${Languages.nameOf(lang)} is ready.' : 'Download failed.');
-    } on Exception catch (e) {
-      if (mounted) context.snack('Download failed: $e');
-    } finally {
-      if (mounted) setState(() => _downloading = false);
-    }
   }
 
   @override
@@ -98,14 +88,7 @@ class _TranslationSettingsPageState extends ConsumerState<TranslationSettingsPag
           ],
           if (info.id == 'mlkit') ...[
             const SectionLabel('On-device models'),
-            ListTile(
-              leading: const Icon(Icons.download_for_offline_outlined),
-              title: Text('Download ${Languages.nameOf(target)}'),
-              subtitle: const Text('Source-language models download automatically when first needed.'),
-              trailing: _downloading
-                  ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2))
-                  : FilledButton.tonal(onPressed: () => _downloadModel(target), child: const Text('Download')),
-            ),
+            _ModelList(target: target),
           ],
           const Padding(
             padding: EdgeInsets.all(16),
@@ -116,6 +99,123 @@ class _TranslationSettingsPageState extends ConsumerState<TranslationSettingsPag
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Installed language models, with download, retry and delete.
+class _ModelList extends ConsumerStatefulWidget {
+  const _ModelList({required this.target});
+
+  final String target;
+
+  @override
+  ConsumerState<_ModelList> createState() => _ModelListState();
+}
+
+class _ModelListState extends ConsumerState<_ModelList> {
+  late final OnDeviceTranslation _engine = ref.read(onDeviceTranslationProvider);
+  StreamSubscription<String>? _changes;
+  String? _unavailable;
+
+  @override
+  void initState() {
+    super.initState();
+    _changes = _engine.models.changes.listen((_) {
+      if (mounted) setState(() {});
+    });
+    unawaited(_check());
+  }
+
+  @override
+  void didUpdateWidget(_ModelList old) {
+    super.didUpdateWidget(old);
+    if (old.target != widget.target) unawaited(_check());
+  }
+
+  @override
+  void dispose() {
+    unawaited(_changes?.cancel());
+    super.dispose();
+  }
+
+  /// ML Kit cannot list installed models, so ask about each offered language.
+  Future<void> _check() async {
+    try {
+      for (final language in {widget.target, for (final l in Languages.all) l.code}) {
+        await _engine.models.isDownloaded(language);
+        if (!mounted) return;
+      }
+      setState(() {});
+    } on TranslationException catch (e) {
+      if (mounted) setState(() => _unavailable = e.message);
+    }
+  }
+
+  Future<void> _run(Future<void> Function() action) async {
+    try {
+      await action();
+    } on TranslationException catch (e) {
+      if (mounted) context.snack(e.message);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final unavailable = _unavailable;
+    if (unavailable != null) return ListTile(leading: const Icon(Icons.error_outline), title: Text(unavailable));
+    // The target first, then whatever else is installed or in progress.
+    final shown = [
+      widget.target,
+      for (final l in Languages.all)
+        if (l.code != widget.target && _engine.models.statusOf(l.code).state != ModelState.notDownloaded) l.code,
+    ];
+    return Column(
+      children: [
+        for (final language in shown) _tile(language),
+        const ListTile(dense: true, title: Text('Source-language models download automatically when first needed.')),
+      ],
+    );
+  }
+
+  Widget _tile(String language) {
+    final status = _engine.models.statusOf(language);
+    final (subtitle, trailing) = switch (status.state) {
+      ModelState.downloading => (
+          'Downloading…',
+          const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2)) as Widget,
+        ),
+      // English is built into ML Kit and cannot be removed.
+      ModelState.downloaded => (
+          'Downloaded',
+          language == 'en'
+              ? const Icon(Icons.check)
+              : IconButton(
+                  tooltip: 'Delete',
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: () => unawaited(_run(() => _engine.deleteModel(language))),
+                ),
+        ),
+      ModelState.failed => (
+          status.error ?? 'Download failed',
+          FilledButton.tonal(
+            onPressed: () => unawaited(_run(() => _engine.models.ensure(language))),
+            child: const Text('Retry'),
+          ),
+        ),
+      ModelState.notDownloaded => (
+          'Not downloaded',
+          FilledButton.tonal(
+            onPressed: () => unawaited(_run(() => _engine.models.ensure(language))),
+            child: const Text('Download'),
+          ),
+        ),
+    };
+    return ListTile(
+      leading: const Icon(Icons.download_for_offline_outlined),
+      title: Text(Languages.nameOf(language)),
+      subtitle: Text(subtitle),
+      trailing: trailing,
     );
   }
 }

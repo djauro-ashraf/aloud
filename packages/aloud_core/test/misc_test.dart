@@ -18,7 +18,7 @@ void main() {
       };
       expect(plan.assemble(results), ['A', 'B', 'C', 'D', 'E']);
     });
-    test('long text splits and reassembles; missing chunk falls back', () {
+    test('long text splits and reassembles; a missing chunk yields no translation', () {
       final long = '${'alpha ' * 30}.';
       final plan = BatchPlan.build([long, 'short'], maxTexts: 10, maxChars: 60);
       final items = [for (final b in plan.batches) ...b];
@@ -26,7 +26,7 @@ void main() {
       final partial = {BatchPlan.key(items.firstWhere((i) => i.source == 1)): 'SHORT'};
       final out = plan.assemble(partial);
       expect(out[1], 'SHORT');
-      expect(out[0].contains('alpha'), isTrue); // fell back to original pieces
+      expect(out[0], isNull); // never a mix of translated and original pieces
     });
   });
 

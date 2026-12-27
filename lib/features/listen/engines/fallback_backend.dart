@@ -37,6 +37,14 @@ final class FallbackSpeechBackend implements SpeechBackend, SpokenOffsetSource {
   int _failures = 0;
   DateTime? _unhealthyUntil;
 
+  /// Set by a failure that waiting cannot fix (bad or missing key). The
+  /// factory builds a new backend when those settings change.
+  bool _needsSettings = false;
+
+  /// A pause during a failing attempt must hold the fallback voice too.
+  final _gate = PlayGate();
+  int _epoch = 0;
+
   @override
   EngineKind get kind => _primary.kind;
 
@@ -52,6 +60,7 @@ final class FallbackSpeechBackend implements SpeechBackend, SpokenOffsetSource {
       };
 
   bool get _primaryHealthy {
+    if (_needsSettings) return false;
     final until = _unhealthyUntil;
     if (until == null) return true;
     if (_clock().isAfter(until)) {
@@ -76,37 +85,50 @@ final class FallbackSpeechBackend implements SpeechBackend, SpokenOffsetSource {
       _primary.renderAhead(items, onProgress: onProgress, isCancelled: isCancelled);
 
   @override
-  Future<SpeakOutcome> speak(SpeechItem item, {required double speed}) async {
+  Future<SpeakOutcome> speak(SpeechItem item, {required double speed, void Function()? onStart}) async {
+    final epoch = _epoch;
     if (_primaryHealthy) {
       _current = _primary;
       try {
-        final outcome = await _primary.speak(item, speed: speed);
+        final outcome = await _primary.speak(item, speed: speed, onStart: onStart);
         _failures = 0;
         return outcome;
       } on SpeechException catch (e) {
         _failures++;
+        _needsSettings = e.failure.needsSettings;
         if (e.retryable == false || _failures >= failureThreshold) {
           _unhealthyUntil = _clock().add(cooldown);
         }
         onFallback?.call(e.message);
       }
     }
+    await _gate.wait();
+    if (epoch != _epoch) return SpeakOutcome.cancelled;
     _current = _fallback;
     final voice = _fallbackVoice();
     return _fallback.speak(
       SpeechItem(text: item.text, voice: voice, key: item.key),
       speed: speed,
+      onStart: onStart,
     );
   }
 
   @override
-  Future<void> pause() => _current.pause();
+  Future<void> pause() {
+    _gate.pause();
+    return _current.pause();
+  }
 
   @override
-  Future<void> resume() => _current.resume();
+  Future<void> resume() {
+    _gate.open();
+    return _current.resume();
+  }
 
   @override
   Future<void> stop() async {
+    _epoch++;
+    _gate.open();
     await _primary.stop();
     await _fallback.stop();
   }

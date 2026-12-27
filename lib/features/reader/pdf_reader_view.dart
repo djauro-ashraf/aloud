@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer';
 
 import 'package:aloud_core/aloud_core.dart';
 import 'package:flutter/foundation.dart';
@@ -11,262 +12,286 @@ import '../../core/highlight.dart';
 import '../../core/prefs.dart';
 import '../../core/ui/widgets.dart';
 import '../../data/models/models.dart';
-import 'pdf_geometry.dart';
+import 'pdf_session.dart';
 import 'reading_controller.dart';
+
+/// What to paint on the pages: rectangles in PDF page space, keyed by the
+/// zero-based page index they belong to.
+final class PdfHighlight {
+  const PdfHighlight({this.lines = const {}, this.words = const {}, this.markedPage});
+
+  /// One box per text line of the sentence being read.
+  final Map<int, List<PageBox>> lines;
+
+  /// The word being spoken, when the voice reports one.
+  final Map<int, List<PageBox>> words;
+
+  /// A page to mark as a whole because the sentence cannot be located on it.
+  final int? markedPage;
+
+  static const none = PdfHighlight();
+}
 
 /// The PDF as it was printed, with the spoken sentence (and, with the device
 /// voice, the spoken word) marked on the page.
 ///
-/// * the highlight is drawn over the page from the PDF's own text positions;
-/// * double-tapping text starts reading from that sentence, in any chapter;
-/// * the view follows the narrator unless the reader is scrolling;
-/// * a page-number handle on the right scrolls long documents quickly.
+/// Everything it needs about text positions comes from the [PdfSession], which
+/// outlives this widget. A page is covered until its taps and highlighting
+/// work; after that a tap is a lookup, with no reading of the PDF.
 class PdfReaderView extends ConsumerStatefulWidget {
-  const PdfReaderView({super.key, required this.doc, required this.controller});
+  const PdfReaderView({
+    super.key,
+    required this.doc,
+    required this.controller,
+    required this.session,
+    required this.visible,
+  });
 
   final Doc doc;
   final PdfViewerController controller;
+  final PdfSession session;
+
+  /// False while the text view is shown instead. The view is kept, with its
+  /// zoom and position, but does no work.
+  final bool visible;
 
   @override
   ConsumerState<PdfReaderView> createState() => _PdfReaderViewState();
 }
 
 class _PdfReaderViewState extends ConsumerState<PdfReaderView> {
-  /// After the reader touches the page, the view leaves it alone this long.
-  static const _followPause = Duration(seconds: 4);
-
   /// How far from a fingertip's centre a word may be and still count as tapped.
   static const _fingertipDp = 40.0;
 
   late final String _path;
-  late final PdfGeometry _geometry;
   late final PdfViewerParams _params;
   final _highlight = ValueNotifier<PdfHighlight>(PdfHighlight.none);
   late final ValueNotifier<PdfHighlightStyle> _style;
 
-  /// How long the page may stay covered while it is being prepared; past this
-  /// it is shown anyway, so a problem can never leave the reader blocked.
-  static const _prepareTimeout = Duration(seconds: 10);
-
-  PdfSectionMap? _sectionMap;
-  final _sections = <int, ReaderSection>{};
-  SentenceGeometry? _sentence;
-  int? _unlocatedPage;
-  int _request = 0;
-  int _aheadRequest = 0;
-  DateTime _lastTouch = DateTime.fromMillisecondsSinceEpoch(0);
   bool _viewerReady = false;
-  bool _restoredPosition = false;
+  bool _restored = false;
 
-  /// The text and block positions near the reading position are worked out.
-  bool _prepared = false;
+  /// The reader has scrolled or zoomed here since the view was last shown.
+  bool _moved = false;
 
-  /// Viewer and preparation are both done: the page is shown and can be used.
-  bool _ready = false;
+  /// The last build, reused while hidden.
+  Widget? _shownContent;
 
-  /// A tap is being resolved and it is taking a noticeable while.
-  bool _locating = false;
-  Timer? _readyTimeout;
-  ReaderSection? _preparedFor;
-  int? _preparedPage;
+  /// The sentence being narrated, once its section is indexed.
+  SectionPageIndex? _index;
+  int _sentence = 0;
+
+  /// Page of the narrated paragraph, and whether to outline it.
+  int? _page;
+  bool _unlocated = false;
+
+  /// What was last scrolled to, so preparation finishing doesn't move the view.
+  (int, int)? _followed;
+
+  PdfSession get _session => widget.session;
 
   @override
   void initState() {
     super.initState();
     _path = ref.read(servicesProvider).paths.sourceFile(widget.doc.id, widget.doc.sourceFile ?? 'source.pdf').path;
-    _geometry = PdfGeometry(_path);
     _style = ValueNotifier(PdfHighlightStyle.from(ref.read(settingsProvider)));
     _params = PdfViewerParams(
       onGeneralTap: _onGeneralTap,
       pageOverlaysBuilder: _pageOverlays,
       viewerOverlayBuilder: _viewerOverlays,
-      onInteractionStart: (_) => _touched(),
-      onInteractionEnd: (_) => _touched(),
+      onInteractionStart: (_) => _userMoved(),
       onPageChanged: _onPageChanged,
       onViewerReady: (_, _) {
         _viewerReady = true;
-        _restorePosition();
-        _markReady();
+        final anchor = _session.anchor;
+        if (anchor != null && !anchor.fromPages) {
+          // First opened after browsing in the text view.
+          _session.anchor = null;
+          _restored = true;
+          _scrollToPage(anchor.page);
+        }
+        _restore();
+        _onPageChanged(widget.controller.pageNumber);
       },
     );
-    _readyTimeout = Timer(_prepareTimeout, () {
-      if (mounted && !_ready) setState(() => _ready = true);
-    });
-
+    _session.addListener(_onSession);
     ref
-      ..listenManual(readingProvider.select((s) => (s.content, s.cursor)), (_, _) => unawaited(_locate()),
-          fireImmediately: true)
+      ..listenManual(readingProvider.select((s) => (s.content, s.section, s.cursor, s.translated)),
+          (_, _) => _update(), fireImmediately: true)
+      // Pressing play means "show me what is being read".
+      ..listenManual(readingProvider.select((s) => s.isPlaying), (was, playing) {
+        if (!playing || was == true || !widget.visible) return;
+        _moved = false;
+        _followed = null;
+        _session.following = true;
+        _update();
+      })
       ..listenManual(wordCursorProvider, (_, _) => _publish())
       ..listenManual(settingsProvider.select((m) => Prefs.highlightMode.read(m)), (_, _) => _publish())
       ..listenManual(settingsProvider.select(PdfHighlightStyle.from), (_, style) => _style.value = style);
   }
 
   @override
+  void didUpdateWidget(PdfReaderView old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.session, widget.session)) {
+      old.session.removeListener(_onSession);
+      _session.addListener(_onSession);
+      _index = null;
+    }
+    // Post-frame: these move the viewer, which must not happen during build.
+    if (old.visible && !widget.visible) WidgetsBinding.instance.addPostFrameCallback((_) => _onHidden());
+    // A turn later than the other view's "hidden" callback, which records where
+    // the reader was there.
+    if (!old.visible && widget.visible) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => Timer.run(_onShown));
+    }
+  }
+
+  @override
   void dispose() {
-    _readyTimeout?.cancel();
+    _session.removeListener(_onSession);
     _highlight.dispose();
     _style.dispose();
-    unawaited(_geometry.dispose());
     super.dispose();
   }
 
-  void _touched() => _lastTouch = DateTime.now();
+  void _onSession() {
+    if (!mounted || !widget.visible) return;
+    setState(() {});
+    _update();
+  }
 
-  // ── Locating and painting the highlight ────────────────────────────────
+  void _userMoved() {
+    _moved = true;
+    _session.following = false;
+  }
 
-  /// Finds the current sentence on the pages. Each call supersedes the last,
-  /// so a fast-moving narrator never paints a stale sentence.
-  Future<void> _locate() async {
-    final request = ++_request;
+  // ── Switching views ────────────────────────────────────────────────────
+
+  void _onHidden() {
+    if (!mounted || !_viewerReady || !widget.controller.isReady) return;
+    final page = widget.controller.pageNumber;
+    if (_moved && page != null) _session.anchor = (fromPages: true, page: page - 1);
+    _moved = false;
+    // Keep what is on screen, so coming back is instant; free the rest.
+    widget.controller.releaseCachedImages();
+  }
+
+  void _onShown() {
+    if (!mounted) return;
+    _update();
+    final anchor = _session.anchor;
+    if (anchor != null && !anchor.fromPages && widget.controller.isReady) {
+      // The reader browsed in the text view: show the same place.
+      _session.anchor = null;
+      if (widget.controller.pageNumber != anchor.page + 1) _scrollToPage(anchor.page);
+    } else if (_session.following) {
+      _show();
+    }
+  }
+
+  /// Puts the top of [page] at the top of the view without changing the zoom.
+  void _scrollToPage(int page) {
+    final c = widget.controller;
+    if (!c.isReady || page < 0 || page >= c.layout.pageLayouts.length) return;
+    final visible = c.visibleRect;
+    final top = c.layout.pageLayouts[page].top;
+    unawaited(c.goTo(c.calcMatrixFor(Offset(visible.center.dx, top + visible.height / 2))));
+  }
+
+  // ── Highlight ──────────────────────────────────────────────────────────
+
+  /// Works out what to paint from the index. Never reads the PDF.
+  void _update() {
+    if (!mounted || !widget.visible) return;
     final s = ref.read(readingProvider);
     final content = s.content;
     final index = s.index;
-    if (content == null) return; // the chapter is still loading
-    // Translated text no longer matches the PDF's own text.
-    if (index == null || index.isEmpty || s.translated) {
-      _sentence = null;
-      _unlocatedPage = null;
+    _index = null;
+    _page = null;
+    _unlocated = false;
+    // Translated text no longer matches the printed page.
+    if (content == null || index == null || index.isEmpty || s.translated) {
       _publish();
-      _prepared = true;
-      _markReady();
       return;
     }
     final sentence = index.sentences[s.cursor.clamp(0, index.length - 1)];
-    final page = content.blocks[sentence.block].page;
-
-    // The first time, everything near the reading position is made ready
-    // before the page is shown; afterwards it is kept ahead of the reader.
-    if (_prepared) {
-      _prepareAhead(content, page ?? 0);
+    _page = content.blocks[sentence.block].page;
+    _sentence = sentence.index;
+    _index = _session.indexOf(s.section);
+    if (_index == null) {
+      unawaited(_session.prepareSection(s.section)); // notifies when ready
     } else {
-      await _prepareFirst(content, page ?? 0);
-      if (!mounted || request != _request) return;
+      // Outline the page only when there are words to find but none were.
+      _unlocated = _index!.sentenceLines(_sentence).isEmpty && WordTokenizer.spans(sentence.text).isNotEmpty;
     }
-
-    final geometry = await _geometry.sentence(content, sentence);
-    // Marking the whole page is only honest when words of the block exist but
-    // none can be found (a scanned page). If the block is located and just this
-    // sentence is not, or it is only punctuation ("…"), an outline would point
-    // at the wrong place or at nothing, so none is drawn.
-    final blockLost = geometry == null &&
-        WordTokenizer.spans(content.blocks[sentence.block].text).isNotEmpty &&
-        await _geometry.placementOf(content, sentence.block) == null;
-    if (!mounted || request != _request) return;
-
-    _sentence = geometry;
-    _unlocatedPage = blockLost ? page : null;
     _publish();
-    _restorePosition();
-    _follow(geometry, page);
-  }
-
-  Future<void> _prepareFirst(ReaderSection content, int page) async {
-    _preparedFor = content;
-    _preparedPage = page;
-    try {
-      await _geometry.prepare(content, page: page);
-    } on Object {
-      // Without page text the highlight simply falls back to marking the page.
-    }
-    _prepared = true;
-    _markReady();
-  }
-
-  /// Keeps the pages around the reading position ready as it moves.
-  void _prepareAhead(ReaderSection content, int page) {
-    if (identical(_preparedFor, content) && _preparedPage == page) return;
-    _preparedFor = content;
-    _preparedPage = page;
-    unawaited(_prepareQuietly(content, page));
-  }
-
-  Future<void> _prepareQuietly(ReaderSection content, int page) async {
-    try {
-      await _geometry.prepare(content, page: page);
-    } on Object {
-      // Preparation is only an optimisation; a tap will do the work itself.
+    _restore();
+    final at = (s.section, sentence.index);
+    if (_followed != at && _index != null) {
+      _followed = at;
+      if (_session.following && Prefs.autoScroll.read(ref.read(settingsProvider))) _show();
     }
   }
 
-  /// The reader scrolled to another page: get its surroundings ready too, in
-  /// whichever chapter they belong to.
-  void _onPageChanged(int? pageNumber) {
-    if (pageNumber == null || !_prepared) return;
-    unawaited(_prepareAround(pageNumber - 1));
-  }
-
-  Future<void> _prepareAround(int page) async {
-    final request = ++_aheadRequest;
-    final s = ref.read(readingProvider);
-    final section = await _sectionMapFor().sectionOfPage(page);
-    if (section == null || !mounted || request != _aheadRequest) return;
-    final content = section == s.section && s.content != null ? s.content! : await _readSection(section);
-    if (!mounted || request != _aheadRequest) return;
-    await _prepareQuietly(content, page);
-  }
-
-  /// Shows the page once the viewer and the preparation are both done.
-  void _markReady() {
-    if (_ready || !_prepared || !_viewerReady || !mounted) return;
-    _readyTimeout?.cancel();
-    setState(() => _ready = true);
-  }
-
-  /// Sends what to paint to the page overlays.
   void _publish() {
+    if (!mounted || !widget.visible) return;
     final mode = HighlightMode.parse(Prefs.highlightMode.read(ref.read(settingsProvider)));
-    if (mode == HighlightMode.off) {
+    final index = _index;
+    if (mode == HighlightMode.off || index == null) {
       _highlight.value = PdfHighlight.none;
       return;
     }
-    final geometry = _sentence;
-    if (geometry == null) {
-      _highlight.value = PdfHighlight(markedPage: _unlocatedPage);
+    if (_unlocated) {
+      _highlight.value = PdfHighlight(markedPage: _page);
       return;
     }
     final word = ref.read(wordCursorProvider);
-    final wordBoxes = word == null ? const <int, List<PageBox>>{} : geometry.wordBoxes(word);
-    final hasWord = wordBoxes.isNotEmpty;
+    final words = word == null ? const <int, List<PageBox>>{} : index.wordBoxes(_sentence, word);
+    final hasWord = words.isNotEmpty;
     _highlight.value = PdfHighlight(
-      lines: mode.showsSentence(hasWord: hasWord) ? geometry.lines : const {},
-      words: mode.showsWord(hasWord: hasWord) ? wordBoxes : const {},
+      lines: mode.showsSentence(hasWord: hasWord) ? index.sentenceLines(_sentence) : const {},
+      words: mode.showsWord(hasWord: hasWord) ? words : const {},
     );
   }
 
-  // ── Following the narrator ─────────────────────────────────────────────
-
-  /// Brings the first line of the sentence into view while listening, unless
-  /// the reader has just scrolled themselves.
-  void _follow(SentenceGeometry? geometry, int? page) {
+  /// Brings the narrated sentence into view.
+  void _show() {
     final c = widget.controller;
-    if (!c.isReady || !ref.read(readingProvider).isPlaying) return;
-    if (!Prefs.autoScroll.read(ref.read(settingsProvider))) return;
-    if (DateTime.now().difference(_lastTouch) < _followPause) return;
-
-    final first = geometry?.firstLine;
-    if (first != null) {
-      final (pageIndex, box) = first;
+    if (!c.isReady) return;
+    final lines = _index?.sentenceLines(_sentence);
+    if (lines != null && lines.isNotEmpty) {
+      final page = lines.keys.reduce((a, b) => a < b ? a : b);
+      final box = lines[page]!.first;
       final target = c.calcRectForRectInsidePage(
-        pageNumber: pageIndex + 1,
+        pageNumber: page + 1,
         rect: PdfRect(box.left, box.top, box.right, box.bottom),
       );
       unawaited(c.ensureVisible(target, margin: 96));
-    } else if (page != null && c.pageNumber != page + 1) {
-      unawaited(c.goToPage(pageNumber: page + 1));
+    } else if (_page != null && c.pageNumber != _page! + 1) {
+      _scrollToPage(_page!);
     }
   }
 
-  /// Opens on the page the reader left off at, once both the viewer and the
-  /// chapter are ready.
-  void _restorePosition() {
-    if (_restoredPosition || !_viewerReady) return;
-    final s = ref.read(readingProvider);
-    final content = s.content;
-    final index = s.index;
-    if (content == null || index == null || index.isEmpty) return;
-    _restoredPosition = true;
-    final page = content.blocks[index.sentences[s.cursor.clamp(0, index.length - 1)].block].page;
-    if (page != null && page > 0) unawaited(widget.controller.goToPage(pageNumber: page + 1, duration: Duration.zero));
+  /// Opens on the page the reader left off at.
+  void _restore() {
+    if (_restored || !_viewerReady || _page == null) return;
+    _restored = true;
+    final page = _index?.sentenceLines(_sentence).keys.firstOrNull ?? _page!;
+    if (page > 0) unawaited(widget.controller.goToPage(pageNumber: page + 1, duration: Duration.zero));
+  }
+
+  void _onPageChanged(int? pageNumber) {
+    if (pageNumber == null) return;
+    final page = pageNumber - 1;
+    unawaited(_session.preparePage(page, urgent: true));
+    // The neighbours, so scrolling on finds them ready.
+    unawaited(_session.preparePage(page + 1));
+    if (page > 0) unawaited(_session.preparePage(page - 1));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {}); // the "read from this page" button
+    });
   }
 
   // ── Reading from a tap ─────────────────────────────────────────────────
@@ -281,35 +306,42 @@ class _PdfReaderViewState extends ConsumerState<PdfReaderView> {
     if (wanted == null || details.type != wanted) return false;
     final hit = controller.getPdfPageHitTestResult(details.documentPosition, useDocumentLayoutCoordinates: true);
     if (hit == null) return false;
-    _touched();
-    unawaited(_readFromTap(hit));
+    _readAt(hit);
     // A single tap is also used for links and the like; only a double tap is ours alone.
     return mode == TapToRead.doubleTap;
   }
 
-  Future<void> _readFromTap(PdfPageHitTestResult hit) async {
-    final reach = _reachInPoints(hit.page);
-    final found = await _whileLocating(() => _sentenceAt(hit.page.pageNumber - 1, hit.offset.x, hit.offset.y, reach));
-    if (!mounted) return;
-    if (found == null) {
-      context.snack('No readable text there — double-tap on the text itself.');
-      return;
+  void _readAt(PdfPageHitTestResult hit) {
+    final page = hit.page.pageNumber - 1;
+    switch (_session.stateOfPage(page)) {
+      case PreparationState.failed:
+        context.snack('This page could not be prepared. Use "Try again" on it.');
+        return;
+      case PreparationState.unprepared || PreparationState.preparing:
+        unawaited(_session.preparePage(page, urgent: true));
+        context.snack('This page is still being prepared.');
+        return;
+      case PreparationState.ready:
+        break;
     }
-    await ref.read(readingProvider.notifier).readFrom(found.section, found.sentence);
+    final found = Timeline.timeSync(
+      'aloud.tap',
+      () => _session.hit(page, hit.offset.x, hit.offset.y, within: _reachInPoints(hit.page)),
+    );
+    if (found != null) {
+      _read(found);
+    } else if (_session.firstOn(page) == null) {
+      context.snack('This page has no text to tap. If it is a scan, try "Re-process text".');
+    } else {
+      context.snack('No readable text there. Double-tap on the text itself.');
+    }
   }
 
-  /// Runs [task], showing a progress bar if it takes noticeably long, so a
-  /// slow answer never looks like no answer.
-  Future<T> _whileLocating<T>(Future<T> Function() task) async {
-    final timer = Timer(const Duration(milliseconds: 300), () {
-      if (mounted) setState(() => _locating = true);
-    });
-    try {
-      return await task();
-    } finally {
-      timer.cancel();
-      if (mounted && _locating) setState(() => _locating = false);
-    }
+  void _read(PageHit found) {
+    _moved = false;
+    _followed = null;
+    _session.following = true;
+    unawaited(ref.read(readingProvider.notifier).readFrom(found.section, found.sentence));
   }
 
   /// A fingertip's reach, in PDF points at the current zoom.
@@ -317,65 +349,6 @@ class _PdfReaderViewState extends ConsumerState<PdfReaderView> {
     final c = widget.controller;
     final onScreen = c.layout.pageLayouts[page.pageNumber - 1].width * c.currentZoom;
     return _fingertipDp * page.width / onScreen;
-  }
-
-  /// The chapter and sentence nearest a point on [page]. The page may belong
-  /// to a chapter other than the one loaded.
-  Future<({int section, int sentence})?> _sentenceAt(int page, double x, double y, double reach) async {
-    final s = ref.read(readingProvider);
-    final content = s.content;
-    final index = s.index;
-    if (content != null && index != null) {
-      final here = await _geometry.sentenceAt(content, index, page, x, y, maxDistance: reach);
-      if (here != null) return (section: s.section, sentence: here);
-    }
-    final section = await _sectionMapFor().sectionOfPage(page);
-    if (section == null || section == s.section) return null;
-    final other = await _readSection(section);
-    final sentence = await _geometry.sentenceAt(other, SectionIndex.build(other), page, x, y, maxDistance: reach);
-    return sentence == null ? null : (section: section, sentence: sentence);
-  }
-
-  /// Starts reading at the first sentence on the page in view.
-  Future<void> _readFromCurrentPage() async {
-    final page = (widget.controller.pageNumber ?? 1) - 1;
-    final s = ref.read(readingProvider);
-    var section = s.section;
-    var content = s.content;
-    var index = s.index;
-    if (content == null || index == null || index.firstSentenceOnPage(content, page) == null) {
-      final found = await _sectionMapFor().sectionOfPage(page);
-      if (found == null) {
-        if (mounted) context.snack('No readable text on this page.');
-        return;
-      }
-      section = found;
-      content = await _readSection(found);
-      index = SectionIndex.build(content);
-    }
-    final sentence = index.firstSentenceOnPage(content, page);
-    if (sentence == null) {
-      if (mounted) context.snack('No readable text on this page.');
-      return;
-    }
-    await ref.read(readingProvider.notifier).readFrom(section, sentence);
-  }
-
-  PdfSectionMap _sectionMapFor() {
-    final count = ref.read(readingProvider).sectionCount;
-    final existing = _sectionMap;
-    if (existing != null && existing.count == count) return existing;
-    return _sectionMap = PdfSectionMap(count: count, read: _readSection);
-  }
-
-  /// A chapter other than the open one, read once and kept, so the positions
-  /// worked out for it are not thrown away with the object.
-  Future<ReaderSection> _readSection(int section) async {
-    final cached = _sections[section];
-    if (cached != null) return cached;
-    final content = await ref.read(servicesProvider).content.readSection(widget.doc.id, section);
-    if (_sections.length >= 3) _sections.remove(_sections.keys.first);
-    return _sections[section] = content;
   }
 
   // ── Viewer hooks ───────────────────────────────────────────────────────
@@ -386,6 +359,9 @@ class _PdfReaderViewState extends ConsumerState<PdfReaderView> {
             child: CustomPaint(painter: _HighlightPainter(page: page, highlight: _highlight, style: _style)),
           ),
         ),
+        Positioned.fill(
+          child: _PageGate(key: ValueKey(page.pageNumber), session: _session, page: page.pageNumber - 1),
+        ),
       ];
 
   List<Widget> _viewerOverlays(BuildContext context, Size size, PdfViewerHandleLinkTap handleLinkTap) => [
@@ -393,38 +369,152 @@ class _PdfReaderViewState extends ConsumerState<PdfReaderView> {
           controller: widget.controller,
           orientation: ScrollbarOrientation.right,
           thumbSize: const Size(48, 30),
-          thumbBuilder: (context, thumbSize, pageNumber, controller) => _PageHandle(page: pageNumber),
+          thumbBuilder: (context, thumbSize, pageNumber, controller) =>
+              Listener(onPointerDown: (_) => _userMoved(), child: _PageHandle(page: pageNumber)),
         ),
       ];
 
+  Widget? _readButton() {
+    final c = widget.controller;
+    if (!_viewerReady || !c.isReady) return null;
+    final page = (c.pageNumber ?? 1) - 1;
+    if (_session.stateOfPage(page) != PreparationState.ready) return null; // the page says why
+    final first = _session.firstOn(page);
+    if (first == null) return null;
+    return FloatingActionButton.extended(
+      onPressed: () => _read(first),
+      icon: const Icon(Icons.record_voice_over),
+      label: const Text('Read from this page'),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Stack(
+    final last = _shownContent;
+    if (!widget.visible && last != null) return last;
+    final button = _readButton();
+    return _shownContent = Stack(
       children: [
         Positioned.fill(
           child: PdfViewer.file(_path, controller: widget.controller, initialPageNumber: 1, params: _params),
         ),
-        if (_ready)
+        if (!_session.following)
           Positioned(
-            left: 0,
-            right: 0,
-            bottom: 16,
-            child: Center(
-              child: FloatingActionButton.extended(
-                onPressed: () => unawaited(_readFromCurrentPage()),
-                icon: const Icon(Icons.record_voice_over),
-                label: const Text('Read from this page'),
+            right: 16,
+            bottom: 84,
+            child: FloatingActionButton.small(
+              heroTag: null,
+              tooltip: 'Back to the spoken sentence',
+              onPressed: () {
+                _moved = false;
+                _session.following = true;
+                _show();
+              },
+              child: const Icon(Icons.my_location),
+            ),
+          ),
+        if (button != null) Positioned(left: 0, right: 0, bottom: 16, child: Center(child: button)),
+      ],
+    );
+  }
+}
+
+/// What lies over one page: nothing once it is ready, otherwise an honest
+/// account of why it cannot be tapped yet.
+class _PageGate extends StatefulWidget {
+  const _PageGate({super.key, required this.session, required this.page});
+
+  final PdfSession session;
+  final int page;
+
+  @override
+  State<_PageGate> createState() => _PageGateState();
+}
+
+class _PageGateState extends State<_PageGate> {
+  @override
+  void initState() {
+    super.initState();
+    widget.session.addListener(_changed);
+    // Any page on screen (or about to be) gets prepared.
+    unawaited(widget.session.preparePage(widget.page));
+  }
+
+  @override
+  void dispose() {
+    widget.session.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = widget.session;
+    final state = session.stateOfPage(widget.page);
+    switch (state) {
+      case PreparationState.ready:
+        return session.firstOn(widget.page) == null
+            ? const _Note('No selectable text on this page')
+            : const SizedBox.shrink();
+      case PreparationState.unprepared:
+        // Dropped from memory since it was on screen: load it again.
+        WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(session.preparePage(widget.page)));
+      case PreparationState.preparing || PreparationState.failed:
+        break;
+    }
+    final failed = state == PreparationState.failed;
+    final retry = FilledButton.tonal(
+      onPressed: () => unawaited(session.retry(widget.page)),
+      child: const Text('Try again'),
+    );
+    if (session.viewOnly) {
+      return failed
+          ? Align(alignment: Alignment.topCenter, child: Padding(padding: const EdgeInsets.all(8), child: retry))
+          : const _Note('View only: tapping is not ready yet');
+    }
+    final theme = Theme.of(context);
+    return Stack(
+      children: [
+        // Scrolling still works over the cover; only the buttons take touches.
+        Positioned.fill(
+          child: IgnorePointer(
+            child: ColoredBox(
+              color: theme.scaffoldBackgroundColor,
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (failed)
+                        Icon(Icons.error_outline, size: 32, color: theme.colorScheme.error)
+                      else
+                        const SizedBox(width: 28, height: 28, child: CircularProgressIndicator(strokeWidth: 3)),
+                      const SizedBox(height: 12),
+                      Text(
+                        failed ? "Couldn't prepare page ${widget.page + 1}" : 'Preparing page ${widget.page + 1}…',
+                        style: theme.textTheme.titleSmall,
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
-        if (_locating) const Positioned(top: 0, left: 0, right: 0, child: LinearProgressIndicator()),
-        // Covers the page until highlighting and tapping are ready to use.
-        Positioned.fill(
-          child: IgnorePointer(
-            ignoring: _ready,
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 250),
-              child: _ready ? const SizedBox.shrink() : const _Preparing(),
+        ),
+        Align(
+          alignment: const Alignment(0, 0.45),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (failed) ...[retry, const SizedBox(width: 8)],
+                TextButton(onPressed: session.chooseViewOnly, child: const Text('View without tapping')),
+              ],
             ),
           ),
         ),
@@ -433,25 +523,29 @@ class _PdfReaderViewState extends ConsumerState<PdfReaderView> {
   }
 }
 
-/// Shown over the page while its text and positions are being prepared.
-class _Preparing extends StatelessWidget {
-  const _Preparing();
+/// A small notice at the top of a page.
+class _Note extends StatelessWidget {
+  const _Note(this.text);
+
+  final String text;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return ColoredBox(
-      color: theme.scaffoldBackgroundColor,
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(width: 36, height: 36, child: CircularProgressIndicator(strokeWidth: 3)),
-            const SizedBox(height: 20),
-            Text('Preparing pages…', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 6),
-            Text('Getting highlighting and tapping ready', style: theme.textTheme.bodySmall),
-          ],
+    final scheme = Theme.of(context).colorScheme;
+    return IgnorePointer(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Container(
+            margin: const EdgeInsets.all(6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: scheme.inverseSurface.withValues(alpha: 0.8),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(text, style: TextStyle(color: scheme.onInverseSurface, fontSize: 12)),
+          ),
         ),
       ),
     );

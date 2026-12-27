@@ -92,11 +92,11 @@ Keep the keystore that matches this fingerprint for all future updates. See [`do
 | **Library** | Nested shelves, search, sort, grid/list, "continue listening", per-item progress, share/open-with from other apps |
 | **Formats** | EPUB 2/3, PDF (text layer **or OCR** for scans), TXT/MD, HTML, CBZ comics, web pages & novels |
 | **Reader** | Sentence highlight + auto-follow, tap any sentence to start there, chapters, themes/typography, PDF page view synced to speech |
-| **Voices** | Device TTS · Edge neural (online) · offline neural (Kokoro/Piper via Sherpa-ONNX) · your own PC server — with automatic fallback to the device voice |
+| **Voices** | Device TTS · Microsoft neural via Azure Speech (your own key) · offline neural (Kokoro/Piper via Sherpa-ONNX) · your own PC server — with automatic fallback to the device voice |
 | **Natural speech** | Number/date/money/unit/abbreviation normaliser, sentence-aware pauses, gapless playback, audio cache, prefetch, "prepare chapter for offline" |
 | **Rules** | One rule engine: skip notes/links, fix pronunciations, pauses, speed changes, stop / next chapter. Templates + live tester |
 | **Web novels** | Reader-mode extraction, follows "next chapter" links, saves as **one** book, auto-fetches more as you listen, browser view for JS sites |
-| **Translation** | On-device (ML Kit), DeepL, Google, Microsoft, LibreTranslate, OpenAI, Gemini, MyMemory — translated text is read in a matching voice |
+| **Translation** | On-device (ML Kit, with on-device language identification), DeepL, Google, Microsoft, LibreTranslate, OpenAI, Gemini, MyMemory — translated text is read in a matching voice |
 | **Background** | Media notification, lock-screen & headset controls, sleep timer (minutes / end of chapter) |
 | **Privacy** | Optional passphrase lock with a decoy library; API keys in the Android Keystore |
 
@@ -115,14 +115,12 @@ docs/                  ARCHITECTURE.md · FEATURE_MAP.md · ROADMAP.md
 
 ## Honest status
 
-* **Verified:** all 82 pure-Dart core tests pass and `flutter analyze` reports no
-  issues.
-* **Not yet device-verified:** actual audio, the Edge handshake, Sherpa model
-  loading, PDF rendering/OCR, WebView, and media notifications need a device or
-  network.
-* On this Windows machine, `flutter test` currently stops before executing tests
-  because Visual Studio's Windows SDK headers are not installed; install the
-  Windows SDK component to run tests on the Windows host.
+* **Verified:** what is covered, and how, is in
+  [docs/RELIABILITY_REPORT.md](docs/RELIABILITY_REPORT.md).
+* **Not yet device-verified:** everything in 0.3.1 that needs Android: release
+  plugin registration, ML Kit downloads, Azure Speech with a real key, playback,
+  and media notifications.
+* On Windows, `flutter test` needs the Windows SDK headers (see above).
 * Each plugin is isolated behind a small adapter (see ARCHITECTURE.md) so fixes
   stay local.
 * `sherpa_onnx` is pinned to the 1.x line (`<2.0.0`): 2.x changed how espeak data is

@@ -8,7 +8,8 @@
 // Gradle/AGP/Kotlin versions; it only
 //   * raises minSdk to 24 (ML Kit, ONNX runtime),
 //   * adds the commons-compress dependency (voice-model extraction),
-//   * installs the manifest, MainActivity.kt and the notification icon.
+//   * installs the manifest, MainActivity.kt, the notification icon and the
+//     R8 keep rules (without which ML Kit is broken in release builds).
 import 'dart:io';
 
 const minSdk = 24;
@@ -99,6 +100,11 @@ void main(List<String> args) {
   Directory('android/app/src/main/res/drawable').createSync(recursive: true);
   File('android_overrides/res/drawable/ic_stat_aloud.xml').copySync('android/app/src/main/res/drawable/ic_stat_aloud.xml');
   stdout.writeln('✓ notification icon');
+
+  // The Flutter Gradle plugin applies android/app/proguard-rules.pro to
+  // release builds automatically.
+  File('android_overrides/proguard-rules.pro').copySync('android/app/proguard-rules.pro');
+  stdout.writeln('✓ proguard-rules.pro');
 
   stdout.writeln('\nDone. Next: flutter pub get && flutter run');
 }

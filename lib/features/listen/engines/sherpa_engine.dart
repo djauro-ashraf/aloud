@@ -5,7 +5,6 @@ import 'dart:typed_data';
 import 'package:aloud_core/aloud_core.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
-import 'clip_backend.dart';
 import 'sherpa_models.dart';
 import 'speech_backend.dart';
 
@@ -193,6 +192,10 @@ final class SherpaSynthesizer implements ClipSynthesizer {
 
   @override
   String get extension => 'wav';
+
+  // Default noise settings keep the pre-existing cache keys.
+  @override
+  String get variant => noise() == 0.667 && noiseW() == 0.8 ? '' : '${noise()}|${noiseW()}';
 
   @override
   Future<Uint8List> synthesize(String text, VoiceInfo voice) async {

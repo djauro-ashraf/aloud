@@ -32,6 +32,14 @@ final class StatusEvent extends NarratorEvent {
   final NarratorStatus status;
 }
 
+/// Whether sound is actually coming out, as opposed to being wanted.
+enum AudioPhase { silent, preparing, audible }
+
+final class AudioEvent extends NarratorEvent {
+  const AudioEvent(this.phase);
+  final AudioPhase phase;
+}
+
 /// The section's sentences are exhausted ([FlowDirective.none]) or a rule
 /// asked to jump to the next document.
 final class SectionEndEvent extends NarratorEvent {
@@ -93,6 +101,12 @@ final class Narrator {
   bool _inPlacePaused = false;
   Completer<void>? _gate;
   double _stickySpeed = 0;
+  int _loads = 0;
+  int _jumps = 0;
+  AudioPhase _audio = AudioPhase.silent;
+
+  /// The sentence being spoken has started to sound.
+  bool _sounding = false;
   final _blockVerdicts = <int, ParagraphVerdict>{};
 
   NarratorStatus get status => _status;
@@ -104,7 +118,10 @@ final class Narrator {
 
   /// Replaces the section being read. Stops any current speech.
   Future<void> load(ReaderSection section, SectionIndex index, {int startAt = 0}) async {
+    final load = ++_loads;
+    _jumps++; // A sentence chosen in the old section no longer applies.
     await _halt();
+    if (load != _loads) return; // A newer section replaced this one meanwhile.
     _section = section;
     _index = index;
     _cursor = index.isEmpty ? 0 : startAt.clamp(0, index.length - 1);
@@ -128,6 +145,7 @@ final class Narrator {
     if (_status == NarratorStatus.paused && _inPlacePaused) {
       _inPlacePaused = false;
       _setStatus(NarratorStatus.playing);
+      _setAudio(_sounding ? AudioPhase.audible : AudioPhase.preparing);
       _releaseGate();
       await _backend().resume();
       return;
@@ -168,8 +186,10 @@ final class Narrator {
   /// Moves to [sentence]; keeps playing if it was playing.
   Future<void> jumpTo(int sentence) async {
     if (_index.isEmpty) return;
-    final wasPlaying = _status == NarratorStatus.playing;
+    final jump = ++_jumps;
     await _halt();
+    if (jump != _jumps) return; // A later choice replaced this one.
+    final wasPlaying = _status == NarratorStatus.playing;
     _cursor = sentence.clamp(0, _index.length - 1);
     _events.add(CursorEvent(_cursor));
     if (wasPlaying) {
@@ -338,7 +358,17 @@ final class Narrator {
 
     // Speak first so the current sentence is first in any synthesis queue,
     // then hint what comes next.
-    final speaking = backend.speak(item, speed: _effectiveSpeed(plan.restoreSpeed ? plan.speedDelta : 0));
+    _sounding = false;
+    _setAudio(AudioPhase.preparing);
+    final speaking = backend.speak(
+      item,
+      speed: _effectiveSpeed(plan.restoreSpeed ? plan.speedDelta : 0),
+      onStart: () {
+        if (!_alive(token)) return;
+        _sounding = true;
+        if (_status == NarratorStatus.playing) _setAudio(AudioPhase.audible);
+      },
+    );
     unawaited(backend.prefetch(_upcoming(voice, fingerprint)));
     final words = _followWords(backend, plan, token);
     try {
@@ -416,5 +446,12 @@ final class Narrator {
     if (_status == s) return;
     _status = s;
     if (!_events.isClosed) _events.add(StatusEvent(s));
+    if (s != NarratorStatus.playing) _setAudio(AudioPhase.silent);
+  }
+
+  void _setAudio(AudioPhase phase) {
+    if (_audio == phase) return;
+    _audio = phase;
+    if (!_events.isClosed) _events.add(AudioEvent(phase));
   }
 }

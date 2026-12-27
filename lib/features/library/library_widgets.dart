@@ -224,9 +224,11 @@ class MiniPlayer extends ConsumerWidget {
                   ),
                 ),
                 IconButton(
-                  icon: Icon(s.isPlaying ? Icons.pause_circle_filled : Icons.play_circle_fill, size: 36),
+                  icon: s.preparingAudio
+                      ? const SizedBox(width: 32, height: 32, child: CircularProgressIndicator(strokeWidth: 3))
+                      : Icon(s.isPlaying ? Icons.pause_circle_filled : Icons.play_circle_fill, size: 36),
                   onPressed: ctrl.toggle,
-                  tooltip: s.isPlaying ? 'Pause' : 'Play',
+                  tooltip: s.preparingAudio ? 'Preparing audio (tap to cancel)' : (s.isPlaying ? 'Pause' : 'Play'),
                 ),
                 IconButton(icon: const Icon(Icons.close), onPressed: ctrl.close, tooltip: 'Close'),
               ],

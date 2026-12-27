@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:aloud_core/aloud_core.dart';
 
 /// One utterance to speak.
@@ -21,16 +23,34 @@ enum SpeakOutcome { completed, cancelled }
 
 /// A recoverable or fatal speech failure with a user-presentable message.
 final class SpeechException implements Exception {
-  const SpeechException(this.message, {this.retryable = true});
+  const SpeechException(this.message, {this._retryable, this.failure = SpeechFailure.other, this.retryAfter});
 
   final String message;
+  final SpeechFailure failure;
+
+  /// How long the service asked us to wait (rate limits).
+  final Duration? retryAfter;
+  final bool? _retryable;
 
   /// Whether trying the same item again may help (network blips) as opposed
-  /// to a configuration problem (missing model, bad token).
-  final bool retryable;
+  /// to a configuration problem (missing model, bad key).
+  bool get retryable => _retryable ?? failure.isTransient;
 
   @override
   String toString() => message;
+}
+
+/// Turns text into an audio file's bytes. Implemented per engine.
+abstract interface class ClipSynthesizer {
+  /// File extension of the produced audio (`mp3`, `wav`).
+  String get extension;
+
+  /// Synthesis settings that change the audio but are not part of the voice
+  /// id, for the cache key. Empty for the defaults.
+  String get variant;
+
+  /// Must throw [SpeechException] on failure, and never return partial audio.
+  Future<Uint8List> synthesize(String text, VoiceInfo voice);
 }
 
 /// An engine that can tell *where* in the text it currently is.
@@ -48,7 +68,7 @@ abstract interface class SpokenOffsetSource {
 /// Something that can speak text aloud.
 ///
 /// Two families implement this: *direct* engines that speak through the OS
-/// (system TTS), and *clip* engines that synthesise audio files (Edge,
+/// (system TTS), and *clip* engines that synthesise audio files (Azure,
 /// offline neural, PC) which are cached and played by an audio player. The
 /// narrator treats both identically.
 abstract interface class SpeechBackend {
@@ -65,7 +85,9 @@ abstract interface class SpeechBackend {
   /// Speaks [item]. Completes when finished ([SpeakOutcome.completed]) or when
   /// [stop] interrupts it ([SpeakOutcome.cancelled]). Throws
   /// [SpeechException] on failure.
-  Future<SpeakOutcome> speak(SpeechItem item, {required double speed});
+  ///
+  /// [onStart] is called once, when sound actually begins.
+  Future<SpeakOutcome> speak(SpeechItem item, {required double speed, void Function()? onStart});
 
   /// Synthesises [items] into the audio cache without playing them (offline
   /// preparation). Independent of [prefetch], so it keeps running while the

@@ -30,6 +30,7 @@ final class AloudAudioHandler extends BaseAudioHandler {
     required String subtitle,
     required bool playing,
     required bool active,
+    bool buffering = false,
   }) {
     if (!active) {
       mediaItem.add(null);
@@ -46,7 +47,7 @@ final class AloudAudioHandler extends BaseAudioHandler {
       ],
       systemActions: const {MediaAction.skipToNext, MediaAction.skipToPrevious},
       androidCompactActionIndices: const [0, 1, 2],
-      processingState: AudioProcessingState.ready,
+      processingState: buffering ? AudioProcessingState.buffering : AudioProcessingState.ready,
       playing: playing,
     ));
   }

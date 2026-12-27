@@ -1,26 +1,44 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:aloud_core/aloud_core.dart';
-import 'package:just_audio/just_audio.dart';
 
 import 'audio_cache.dart';
 import 'speech_backend.dart';
 
-/// Turns text into an audio file's bytes. Implemented per engine.
-abstract interface class ClipSynthesizer {
-  /// File extension of the produced audio (`mp3`, `wav`).
-  String get extension;
+/// The part of an audio player [ClipSpeechBackend] uses. It behaves as
+/// `just_audio` does, including that a player stays "playing" after its clip
+/// ends.
+abstract interface class ClipPlayer {
+  bool get playing;
 
-  /// Must throw [SpeechException] on failure.
-  Future<Uint8List> synthesize(String text, VoiceInfo voice);
+  /// The current state on listen, then every change.
+  Stream<({bool playing, bool ready, bool completed})> get states;
+
+  /// Loads a file; a player that is "playing" starts it at once. Throws
+  /// [ClipPlayerException] if the file cannot be played.
+  Future<void> open(String path);
+  Future<void> play();
+  Future<void> pause();
+  Future<void> stop();
+  Future<void> setSpeed(double speed);
+  Future<void> dispose();
+}
+
+final class ClipPlayerException implements Exception {
+  const ClipPlayerException(this.message);
+  final String message;
 }
 
 class _Slot {
-  final AudioPlayer player = AudioPlayer();
+  _Slot(this.player);
+
+  final ClipPlayer player;
   String? key;
   Future<void>? loading;
+
+  /// The clip the player currently has open; pinned in the cache.
+  File? file;
 }
 
 /// Speaks by synthesising clips (cache-first) and playing them with two
@@ -35,7 +53,9 @@ final class ClipSpeechBackend implements SpeechBackend {
     required ClipSynthesizer synthesizer,
     required this._cache,
     required this.cacheLimitBytes,
-  })  : _synth = synthesizer;
+    required ClipPlayer Function() newPlayer,
+  })  : _synth = synthesizer,
+        _slots = [_Slot(newPlayer()), _Slot(newPlayer())];
 
   @override
   final EngineKind kind;
@@ -43,8 +63,11 @@ final class ClipSpeechBackend implements SpeechBackend {
   final AudioCache _cache;
   final int cacheLimitBytes;
 
-  final _slots = [_Slot(), _Slot()];
+  final List<_Slot> _slots;
   _Slot? _active;
+
+  /// Holds a clip that becomes ready while playback is paused.
+  final _gate = PlayGate();
   final _inflight = <String, Future<File>>{};
   int _prefetchGen = 0;
   int _epoch = 0;
@@ -54,20 +77,45 @@ final class ClipSpeechBackend implements SpeechBackend {
   @override
   bool get pausesInPlace => true;
 
+  /// Cache identity: what is said, by whom, and with which synthesis settings.
+  String _keyOf(SpeechItem item) {
+    final variant = _synth.variant;
+    return variant.isEmpty ? item.key : Hashing.hex64('${item.key}|$variant');
+  }
+
   Future<File> _file(SpeechItem item) {
-    return _inflight[item.key] ??= () async {
+    final key = _keyOf(item);
+    return _inflight[key] ??= () async {
       try {
-        final cached = await _cache.lookup(item.key, _synth.extension);
+        final cached = await _cache.lookup(key, _synth.extension);
         if (cached != null) return cached;
         final bytes = await _synth.synthesize(item.text, item.voice);
-        final f = await _cache.store(item.key, _synth.extension, bytes);
+        final f = await _cache.store(key, _synth.extension, bytes);
         if (_cache.shouldTrim) unawaited(_cache.trim(cacheLimitBytes));
         return f;
       } finally {
-        unawaited(Future<void>.microtask(() => _inflight.remove(item.key)));
+        // A block body: returning the removed future would re-raise its error
+        // where nothing is listening.
+        unawaited(Future<void>.microtask(() {
+          _inflight.remove(key);
+        }));
       }
     }();
   }
+
+  /// Opens [file] in [slot]'s player, protecting it from eviction meanwhile.
+  Future<void> _open(_Slot slot, File file) async {
+    // A player that finished still counts as playing, and would start the new
+    // clip immediately, on top of the sentence being spoken.
+    if (slot.player.playing) await slot.player.pause();
+    _cache.pin(file);
+    final previous = slot.file;
+    slot.file = file;
+    if (previous != null) _cache.unpin(previous);
+    await slot.player.open(file.path);
+  }
+
+  _Slot get _idle => _slots.firstWhere((s) => !identical(s, _active), orElse: () => _slots.first);
 
   @override
   Future<void> prefetch(List<SpeechItem> upcoming) async {
@@ -78,18 +126,21 @@ final class ClipSpeechBackend implements SpeechBackend {
         final file = await _file(upcoming[i]);
         if (i == 0 && gen == _prefetchGen && !_disposed) await _preload(upcoming[0], file);
       } catch (_) {
-        // Failures surface when the item is actually spoken.
+        // The failure surfaces when the item is actually spoken; the rest of
+        // the queue would only repeat it.
+        return;
       }
     }
   }
 
   Future<void> _preload(SpeechItem item, File file) async {
-    final slot = _slots.firstWhere((s) => !identical(s, _active), orElse: () => _slots.first);
-    if (slot.key == item.key) return;
+    final slot = _idle;
+    final key = _keyOf(item);
+    if (slot.key == key) return;
     await slot.loading;
-    if (slot.key == item.key || identical(slot, _active)) return;
+    if (slot.key == key || identical(slot, _active)) return;
     slot.key = null;
-    final load = slot.player.setFilePath(file.path).then<void>((_) => slot.key = item.key);
+    final load = _open(slot, file).then<void>((_) => slot.key = key);
     slot.loading = load.catchError((Object _) => slot.key = null);
     await slot.loading;
   }
@@ -102,14 +153,32 @@ final class ClipSpeechBackend implements SpeechBackend {
   }) async {
     for (var i = 0; i < items.length; i++) {
       if (_disposed || (isCancelled?.call() ?? false)) return;
-      await _file(items[i]); // throws SpeechException on failure
+      for (var waits = 0;; waits++) {
+        try {
+          await _file(items[i]); // throws SpeechException on failure
+          break;
+        } on SpeechException catch (e) {
+          // A whole chapter runs into per-minute limits; wait rather than give up.
+          if (e.failure != SpeechFailure.rateLimit || waits >= 5) rethrow;
+          var seconds = (e.retryAfter?.inSeconds ?? 20).clamp(1, 60);
+          while (seconds-- > 0) {
+            if (_disposed || (isCancelled?.call() ?? false)) return;
+            await Future<void>.delayed(const Duration(seconds: 1));
+          }
+        }
+      }
       onProgress?.call(i + 1);
     }
   }
 
   @override
-  Future<SpeakOutcome> speak(SpeechItem item, {required double speed}) async {
+  Future<SpeakOutcome> speak(SpeechItem item, {required double speed, void Function()? onStart}) async {
     final epoch = _epoch;
+    final key = _keyOf(item);
+    // Claim a preloaded player before anything asynchronous, so preloading
+    // the next sentence cannot take it.
+    var slot = _slots.where((s) => s.key == key).firstOrNull;
+    if (slot != null) _active = slot;
     final File file;
     try {
       file = await _file(item);
@@ -120,30 +189,37 @@ final class ClipSpeechBackend implements SpeechBackend {
     }
     if (epoch != _epoch || _disposed) return SpeakOutcome.cancelled;
 
-    var slot = _slots.where((s) => s.key == item.key).firstOrNull;
-    slot ??= _slots.firstWhere((s) => !identical(s, _active), orElse: () => _slots.first);
+    slot = _slots.where((s) => s.key == key).firstOrNull ?? _idle;
+    _active = slot;
     await slot.loading;
     if (epoch != _epoch) return SpeakOutcome.cancelled;
 
     try {
-      if (slot.key != item.key) {
+      if (slot.key != key) {
         slot.key = null;
-        await slot.player.setFilePath(file.path);
-        slot.key = item.key;
+        await _open(slot, file);
+        slot.key = key;
       }
       await slot.player.setSpeed(speed);
-    } on PlayerException catch (e) {
+    } on ClipPlayerException catch (e) {
       // A corrupt cache entry must never wedge playback: drop it and report.
       unawaited(file.delete().catchError((Object _) => file));
-      throw SpeechException('Audio could not be played (${e.message ?? 'unknown error'}).');
+      throw SpeechException('Audio could not be played (${e.message}).');
     }
+    // Paused while this was being prepared: wait to be resumed.
+    await _gate.wait();
     if (epoch != _epoch) return SpeakOutcome.cancelled;
 
-    _active = slot;
     final done = Completer<SpeakOutcome>();
     _playing = done;
-    final sub = slot.player.processingStateStream.listen((s) {
-      if (s == ProcessingState.completed && !done.isCompleted) done.complete(SpeakOutcome.completed);
+    var started = false;
+    final sub = slot.player.states.listen((s) {
+      if (s.completed) {
+        if (!done.isCompleted) done.complete(SpeakOutcome.completed);
+      } else if (!started && s.playing && s.ready) {
+        started = true;
+        onStart?.call();
+      }
     });
     try {
       unawaited(slot.player.play());
@@ -156,18 +232,24 @@ final class ClipSpeechBackend implements SpeechBackend {
   }
 
   @override
-  Future<void> pause() async => _active?.player.pause();
+  Future<void> pause() async {
+    _gate.pause();
+    await _active?.player.pause();
+  }
 
   @override
   Future<void> resume() async {
+    _gate.open();
+    // Continue a clip already under way; one held at the gate starts itself.
     final p = _active?.player;
-    if (p != null) unawaited(p.play());
+    if (_playing != null && p != null) unawaited(p.play());
   }
 
   @override
   Future<void> stop() async {
     _epoch++;
     _prefetchGen++;
+    _gate.open();
     final playing = _playing;
     if (playing != null && !playing.isCompleted) playing.complete(SpeakOutcome.cancelled);
     for (final s in _slots) {
@@ -191,6 +273,9 @@ final class ClipSpeechBackend implements SpeechBackend {
     await stop();
     for (final s in _slots) {
       await s.player.dispose();
+      final file = s.file;
+      if (file != null) _cache.unpin(file);
+      s.file = null;
     }
   }
 }

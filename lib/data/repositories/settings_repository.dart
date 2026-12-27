@@ -22,6 +22,8 @@ final class SettingsRepository {
 /// Names of every secret the app keeps in the platform keystore.
 abstract final class SecretKeys {
   static const pcToken = 'pc.token';
+  static const azureSpeech = 'speech.azure.key';
+  static const azureSpeechRegion = 'speech.azure.region';
   static const deepl = 'translate.deepl';
   static const google = 'translate.google';
   static const azure = 'translate.azure';

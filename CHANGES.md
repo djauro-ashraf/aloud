@@ -1,5 +1,36 @@
 # Changes
 
+## 0.3.1: reliability
+
+**On-device translation and OCR were broken in release builds.** R8 removed the
+constructors ML Kit calls by reflection. Fixed with a keep rule; `tool/verify_apk.py`
+now checks every release.
+
+**"Edge neural" stopped working in October 2026** when Microsoft began refusing
+apps other than Edge. It now uses the official Azure Speech service with your own
+key (free tier: 500,000 characters a month). Voices are the same, and audio
+already cached is reused. Without a key, the device voice is used.
+
+**Translation** identifies the language on the device, lets you correct it per
+document, keeps partial results, can be cancelled, and no longer serves stale or
+half-translated chapters from its cache.
+
+**Also:** the audio cache no longer rescans its folder after every sentence;
+previewing a PC-server voice no longer breaks the one in use; quick chapter
+changes can't show the wrong chapter.
+
+**PDF page view.** Word positions are indexed at import and saved, so a double
+tap is a lookup. A page stays covered until it can be tapped, and a failure says
+so. Switching between pages and text keeps zoom, scroll position and playback.
+Scanned PDFs keep their recognised word positions (re-process older scans).
+
+**Playback** shows "Preparing audio" until sound starts. Pausing during
+preparation now stays paused, and preloading can no longer play the next sentence
+over the current one. "Read from this page" reads that page, not a later one or
+the start of the open chapter. After you scroll away, the page view stays put
+until you tap the "back to the spoken sentence" button, tap a sentence or press
+play.
+
 ## Round 3: more real-world books
 
 Found by running two more files through the app's real code: a 216-page light

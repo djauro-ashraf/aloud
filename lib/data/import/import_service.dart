@@ -7,9 +7,11 @@ import 'package:path/path.dart' as p;
 
 import '../../core/util/ids.dart';
 import '../models/models.dart';
+import '../pdf/pdf_indexer.dart';
 import '../repositories/library_repository.dart';
 import '../storage/app_paths.dart';
 import '../storage/content_store.dart';
+import '../storage/pdf_index_store.dart';
 import 'article_extractor.dart';
 import 'comic_importer.dart';
 import 'epub_importer.dart';
@@ -200,6 +202,7 @@ final class ImportService {
     if (cover != null) await _paths.coverFile(id).writeAsBytes(cover);
 
     await _content.writeAll(id, sections);
+    await _indexPages(id, sections, book);
     final doc = Doc(
       id: id,
       title: book.title,
@@ -244,7 +247,10 @@ final class ImportService {
     final sections = book.sections.where((s) => s.blocks.isNotEmpty).toList();
     if (sections.isEmpty) throw const ImportException('No readable text was found.');
 
+    // The old indexes describe the old text.
+    await PdfIndexStore(_paths.docDir(doc.id)).clear();
     await _content.writeAll(doc.id, sections);
+    await _indexPages(doc.id, sections, book);
     for (var i = sections.length; i < doc.sectionCount; i++) {
       final stale = _paths.sectionFile(doc.id, i);
       if (await stale.exists()) await stale.delete();
@@ -277,6 +283,18 @@ final class ImportService {
     final content = await _content.readSection(id, section);
     final sentence = SectionIndex.build(content).firstSentenceOnPage(content, page);
     return ReadingPosition(section: section, sentence: sentence ?? 0);
+  }
+
+  /// Builds a PDF's page indexes while its extracted text is at hand. If this
+  /// fails the book still imports; pages are then indexed when first viewed.
+  Future<void> _indexPages(String id, List<ReaderSection> sections, ParsedBook book) async {
+    final words = book.pageWords;
+    if (words == null) return;
+    try {
+      await writePdfIndexes(PdfIndexStore(_paths.docDir(id)), sections, words, keepWords: book.recognised);
+    } on Object {
+      // A cache that could not be written, not a failed import.
+    }
   }
 
   Future<void> _deleteDir(String id) async {

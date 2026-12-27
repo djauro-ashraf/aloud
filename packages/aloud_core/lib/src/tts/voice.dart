@@ -3,8 +3,9 @@ enum EngineKind {
   /// The phone's built-in text-to-speech service. Free, instant, offline.
   system('Device voice'),
 
-  /// Microsoft Edge neural voices. Online, very natural.
-  edge('Edge neural (online)'),
+  /// Microsoft neural voices through Azure Speech. Online, very natural.
+  /// (Named `edge` because that is what saved settings contain.)
+  edge('Microsoft neural (online)'),
 
   /// On-device neural voices (Sherpa-ONNX: Kokoro / Piper). Offline.
   sherpa('Offline neural'),

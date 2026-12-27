@@ -18,6 +18,7 @@ import '../web_import/browser_page.dart';
 import '../web_import/web_import_service.dart';
 import 'highlight_sheet.dart';
 import 'pdf_reader_view.dart';
+import 'pdf_session.dart';
 import 'player_bar.dart';
 import 'reader_sheets.dart';
 import 'reading_controller.dart';
@@ -36,8 +37,15 @@ class ReaderPage extends ConsumerStatefulWidget {
 /// Books already offered a re-process during this run, so the offer is made once.
 final _offeredReprocess = <String>{};
 
-class _ReaderPageState extends ConsumerState<ReaderPage> {
+class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObserver {
   final _pdf = PdfViewerController();
+
+  /// The open PDF's index and view state; outlives both views.
+  PdfSession? _session;
+
+  /// Views are built when first shown, then kept.
+  bool _pagesShown = false;
+  bool _textShown = false;
   bool _pageMode = true;
   bool _fetching = false;
 
@@ -47,6 +55,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(Future<void>.microtask(() => ref.read(readingProvider.notifier).open(widget.docId)));
     ref.listenManual<Doc?>(docProvider(widget.docId), (_, doc) => _offerReprocess(doc), fireImmediately: true);
     ref.listenManual<bool>(
@@ -57,7 +66,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
   }
 
   @override
+  void didHaveMemoryPressure() {
+    if (!_pdf.isReady) return;
+    _session?.releaseMemory((_pdf.pageNumber ?? 1) - 1);
+    _pdf.releaseCachedImages();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(WakelockPlus.disable());
     super.dispose();
   }
@@ -69,7 +86,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
 
     ref.listen<String?>(readingProvider.select((s) => s.notice), (_, n) {
       if (n == null) return;
-      context.snack(n);
+      context.snack(
+        n,
+        action: ref.read(readingProvider).chooseLanguage
+            ? SnackBarAction(label: 'Choose', onPressed: () => unawaited(showSourceLanguageSheet(context)))
+            : null,
+      );
       ctrl.clearNotice();
     });
     ref.listen<String?>(readingProvider.select((s) => s.error), (_, e) {
@@ -96,6 +118,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
     final isPdf = doc.kind == DocKind.pdf;
     // Translated speech no longer matches the printed page, so show the text.
     final showPages = isPdf && _pageMode && !s.translated;
+    // Watching keeps the session for as long as this page is open.
+    _session = isPdf ? ref.watch(pdfSessionProvider(doc.id)) : null;
+    if (showPages) _pagesShown = true;
+    if (isPdf && !showPages) _textShown = true;
 
     return Scaffold(
       appBar: AppBar(
@@ -132,18 +158,24 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
               icon: const Icon(Icons.text_fields),
               onPressed: () => showAppearanceSheet(context),
             ),
-          IconButton(
-            tooltip: s.translated ? 'Show original' : 'Translate',
-            icon: s.translating
-                ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                : Icon(Icons.translate, color: s.translated ? Theme.of(context).colorScheme.primary : null),
-            onPressed: () => ctrl.setTranslated(!s.translated),
-          ),
+          if (s.translating)
+            IconButton(
+              tooltip: 'Cancel translation',
+              icon: const Icon(Icons.close),
+              onPressed: () => unawaited(ctrl.cancelTranslation()),
+            )
+          else
+            IconButton(
+              tooltip: s.translated ? 'Show original' : 'Translate',
+              icon: Icon(Icons.translate, color: s.translated ? Theme.of(context).colorScheme.primary : null),
+              onPressed: () => ctrl.setTranslated(!s.translated),
+            ),
           PopupMenuButton<String>(
             onSelected: (v) => _onMenu(v, doc),
             itemBuilder: (_) => [
               const PopupMenuItem(value: 'voices', child: Text('Voice & engine')),
               const PopupMenuItem(value: 'rules', child: Text('Listening rules')),
+              const PopupMenuItem(value: 'language', child: Text('Source language')),
               const PopupMenuItem(value: 'translation', child: Text('Translation settings')),
               if (doc.kind == DocKind.web && doc.nextUrl != null)
                 const PopupMenuItem(value: 'more', child: Text('Fetch more chapters')),
@@ -154,10 +186,40 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
             ],
           ),
         ],
+        bottom: s.translating
+            ? PreferredSize(
+                preferredSize: const Size.fromHeight(4),
+                child: LinearProgressIndicator(value: s.translateProgress),
+              )
+            : null,
       ),
-      body: showPages
-          ? PdfReaderView(key: _pageViewKey, doc: doc, controller: _pdf)
-          : const TextReaderView(bottomPadding: 40),
+      // Both views of a PDF stay alive, so switching keeps zoom, scroll
+      // position and everything prepared.
+      body: !isPdf
+          ? const TextReaderView(bottomPadding: 40)
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                if (_pagesShown)
+                  _Pane(
+                    key: const ValueKey('pages'),
+                    shown: showPages,
+                    child: PdfReaderView(
+                      key: _pageViewKey,
+                      doc: doc,
+                      controller: _pdf,
+                      session: _session!,
+                      visible: showPages,
+                    ),
+                  ),
+                if (_textShown)
+                  _Pane(
+                    key: const ValueKey('text'),
+                    shown: !showPages,
+                    child: TextReaderView(bottomPadding: 40, visible: !showPages, session: _session),
+                  ),
+              ],
+            ),
       bottomNavigationBar: _fetching ? const LinearProgressIndicator() : const PlayerBar(),
     );
   }
@@ -200,6 +262,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
     if (updated != null) {
       await ctrl.reloadFromStorage();
       if (!mounted) return;
+      // Everything prepared for the old text is stale.
+      ref.invalidate(pdfSessionProvider(doc.id));
       setState(() => _pageViewKey = UniqueKey());
       context.snack('Text re-processed.');
     }
@@ -213,6 +277,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
         unawaited(context.push('/rules'));
       case 'translation':
         unawaited(context.push('/settings/translation'));
+      case 'language':
+        await showSourceLanguageSheet(context);
       case 'open':
         final u = Uri.tryParse(doc.sourceUrl ?? '');
         if (u != null) await launchUrl(u, mode: LaunchMode.externalApplication);
@@ -238,4 +304,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> {
         }
     }
   }
+}
+
+/// One of the two views of a PDF: kept while hidden, but not painted or
+/// animated.
+class _Pane extends StatelessWidget {
+  const _Pane({super.key, required this.shown, required this.child});
+
+  final bool shown;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Offstage(offstage: !shown, child: TickerMode(enabled: shown, child: child));
 }

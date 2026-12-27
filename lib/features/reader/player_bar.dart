@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:aloud_core/aloud_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -21,6 +23,8 @@ class PlayerBar extends ConsumerWidget {
     final scheme = Theme.of(context).colorScheme;
     final speed = ref.pref(Prefs.speed);
     final busy = s.loading || s.translating;
+    final preparing = s.preparingAudio;
+    final starting = preparing || s.isPlaying;
     final position = _Position.of(s);
 
     return Material(
@@ -33,7 +37,7 @@ class PlayerBar extends ConsumerWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              _ProgressLine(position: position),
+              _ProgressLine(position: position, status: preparing ? 'Preparing audio…' : null),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -55,14 +59,23 @@ class PlayerBar extends ConsumerWidget {
                   SizedBox(
                     width: 64,
                     height: 64,
-                    child: busy
-                        ? const Padding(padding: EdgeInsets.all(18), child: CircularProgressIndicator())
-                        : IconButton.filled(
+                    child: _Delayed(
+                      busy: busy,
+                      busyChild: const Padding(padding: EdgeInsets.all(18), child: CircularProgressIndicator()),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          IconButton.filled(
                             iconSize: 36,
-                            icon: Icon(s.isPlaying ? Icons.pause : Icons.play_arrow),
-                            tooltip: s.isPlaying ? 'Pause' : 'Play',
+                            icon: Icon(starting ? Icons.pause : Icons.play_arrow),
+                            tooltip: preparing ? 'Preparing audio (tap to cancel)' : (s.isPlaying ? 'Pause' : 'Play'),
                             onPressed: ctrl.toggle,
                           ),
+                          // Wanted, but not yet audible.
+                          if (preparing) const IgnorePointer(child: CircularProgressIndicator(strokeWidth: 3)),
+                        ],
+                      ),
+                    ),
                   ),
                   IconButton(
                     icon: const Icon(Icons.chevron_right),
@@ -140,9 +153,12 @@ final class _Position {
 /// A thin, read-only progress bar with its label. It reports; it is not a
 /// control, so nothing about it can be dragged and left doing nothing.
 class _ProgressLine extends StatelessWidget {
-  const _ProgressLine({required this.position});
+  const _ProgressLine({required this.position, this.status});
 
   final _Position position;
+
+  /// Replaces the position label while something is being waited for.
+  final String? status;
 
   @override
   Widget build(BuildContext context) {
@@ -160,7 +176,7 @@ class _ProgressLine extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(position.label ?? '', style: style),
+              Text(status ?? position.label ?? '', style: style),
               Text('${(position.fraction * 100).floor()}%', style: style),
             ],
           ),
@@ -168,4 +184,54 @@ class _ProgressLine extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Shows [busyChild] only once work has taken long enough to be worth saying
+/// so; a chapter that is already prepared loads before that.
+class _Delayed extends StatefulWidget {
+  const _Delayed({required this.busy, required this.busyChild, required this.child});
+
+  final bool busy;
+  final Widget busyChild;
+  final Widget child;
+
+  @override
+  State<_Delayed> createState() => _DelayedState();
+}
+
+class _DelayedState extends State<_Delayed> {
+  static const _threshold = Duration(milliseconds: 150);
+  Timer? _timer;
+  bool _show = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_Delayed old) {
+    super.didUpdateWidget(old);
+    if (old.busy != widget.busy) _sync();
+  }
+
+  void _sync() {
+    _timer?.cancel();
+    _show = false;
+    if (widget.busy) {
+      _timer = Timer(_threshold, () {
+        if (mounted) setState(() => _show = true);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.busy && _show ? widget.busyChild : widget.child;
 }

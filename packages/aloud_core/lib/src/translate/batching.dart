@@ -83,13 +83,19 @@ final class BatchPlan {
   /// Key used in the results map passed to [assemble].
   static String key(BatchItem item) => '${item.source}:${item.part}';
 
-  /// [results] maps [key] → translated text. A missing entry falls back to
-  /// the original piece so a failed chunk never loses content.
-  List<String> assemble(Map<String, String> results) => [
-        for (var i = 0; i < count; i++)
-          [
-            for (var p = 0; p < (_parts[i]?.length ?? 0); p++)
-              results['$i:$p'] ?? _parts[i]![p],
-          ].join(' '),
+  /// [results] maps [key] → translated text. A text with any piece missing
+  /// comes back as null: a half-translated paragraph is not a translation.
+  List<String?> assemble(Map<String, String> results) => [
+        for (var i = 0; i < count; i++) _join(i, results),
       ];
+
+  String? _join(int i, Map<String, String> results) {
+    final out = <String>[];
+    for (var p = 0; p < (_parts[i]?.length ?? 0); p++) {
+      final piece = results['$i:$p'];
+      if (piece == null) return null;
+      out.add(piece);
+    }
+    return out.join(' ');
+  }
 }
