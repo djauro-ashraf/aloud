@@ -71,6 +71,7 @@ class FakePlayer implements ClipPlayer {
 
 class Synth implements ClipSynthesizer {
   Completer<void>? gate;
+  Completer<void>? entered;
   SpeechException? error;
 
   @override
@@ -79,6 +80,7 @@ class Synth implements ClipSynthesizer {
   String get variant => '';
   @override
   Future<Uint8List> synthesize(String text, VoiceInfo voice) async {
+    if (entered != null && !entered!.isCompleted) entered!.complete();
     await gate?.future;
     final e = error;
     if (e != null) throw e;
@@ -89,6 +91,14 @@ class Synth implements ClipSynthesizer {
 const _voice = VoiceInfo(engine: EngineKind.edge, id: 'v', name: 'V');
 SpeechItem item(String k) => SpeechItem(text: k, voice: _voice, key: k);
 Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 40));
+
+Future<void> waitUntil(bool Function() condition, {Duration timeout = const Duration(seconds: 5)}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) break;
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
 
 void main() {
   late Directory dir;
@@ -118,38 +128,45 @@ void main() {
   test('preloading into a finished player does not speak over the current sentence', () async {
     final first = backend.speak(item('a'), speed: 1);
     unawaited(backend.prefetch([item('b')]));
-    await settle();
+    await waitUntil(() => sounding().length == 1);
     expect(sounding(), hasLength(1));
     sounding().single.finish();
     await first;
 
-    unawaited(backend.speak(item('b'), speed: 1));
-    unawaited(backend.prefetch([item('c')]));
-    await settle();
+    final second = backend.speak(item('b'), speed: 1);
+    final prefetchC = backend.prefetch([item('c')]);
+    await waitUntil(() => sounding().length == 1 && (sounding().single.path?.endsWith('b.mp3') ?? false));
     expect(sounding(), hasLength(1));
     expect(sounding().single.path, endsWith('b.mp3'));
+    await backend.stop();
+    await second;
+    await prefetchC;
   });
 
   test('pausing while audio is being prepared keeps it silent until resumed', () async {
-    synth.gate = Completer<void>();
+    synth
+      ..entered = Completer<void>()
+      ..gate = Completer<void>();
     var started = false;
-    unawaited(backend.speak(item('a'), speed: 1, onStart: () => started = true));
-    await settle();
+    final spoken = backend.speak(item('a'), speed: 1, onStart: () => started = true);
+    await synth.entered!.future;
     await backend.pause();
     synth.gate!.complete();
-    await settle();
+    await waitUntil(() => players.any((p) => p.ready));
     expect(sounding(), isEmpty);
     expect(started, isFalse);
     await backend.resume();
-    await settle();
+    await waitUntil(() => sounding().length == 1 && started);
     expect(sounding(), hasLength(1));
     expect(started, isTrue);
+    await backend.stop();
+    await spoken;
   });
 
   test('stopping releases a sentence held by a pause', () async {
     await backend.pause();
     final spoken = backend.speak(item('a'), speed: 1);
-    await settle();
+    await waitUntil(() => players.any((p) => p.ready));
     await backend.stop();
     expect(await spoken, SpeakOutcome.cancelled);
     expect(sounding(), isEmpty);
@@ -157,6 +174,7 @@ void main() {
 
   test('a voice that fails while paused does not start the fallback voice', () async {
     synth
+      ..entered = Completer<void>()
       ..gate = Completer<void>()
       ..error = const SpeechException('down', failure: SpeechFailure.network);
     final device = ClipSpeechBackend(
@@ -167,15 +185,17 @@ void main() {
       newPlayer: () => (players..add(FakePlayer())).last,
     );
     final fallback = FallbackSpeechBackend(primary: backend, fallback: device, fallbackVoice: () => _voice);
-    unawaited(fallback.speak(item('z'), speed: 1));
-    await settle();
+    final spoken = fallback.speak(item('z'), speed: 1);
+    await synth.entered!.future;
     await fallback.pause();
     synth.gate!.complete();
     await settle();
     expect(sounding(), isEmpty);
     await fallback.resume();
-    await settle();
+    await waitUntil(() => sounding().length == 1);
     expect(sounding(), hasLength(1));
     await fallback.stop();
+    await spoken;
+    await device.dispose();
   });
 }
