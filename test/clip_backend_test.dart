@@ -109,7 +109,7 @@ void main() {
     );
   });
   tearDown(() async {
-    await backend.stop();
+    await backend.dispose();
     await dir.delete(recursive: true);
   });
 

@@ -80,12 +80,16 @@ final class AudioCache {
 
   Future<List<(File, FileStat)>> _entries() async {
     final out = <(File, FileStat)>[];
-    if (!await dir.exists()) return out;
-    await for (final e in dir.list(followLinks: false)) {
-      if (e is! File) continue;
-      final stat = await e.stat();
-      // It may have been removed or renamed since it was listed.
-      if (stat.type == FileSystemEntityType.file) out.add((e, stat));
+    try {
+      if (!await dir.exists()) return out;
+      await for (final e in dir.list(followLinks: false)) {
+        if (e is! File) continue;
+        final stat = await e.stat();
+        // It may have been removed or renamed since it was listed.
+        if (stat.type == FileSystemEntityType.file) out.add((e, stat));
+      }
+    } on FileSystemException {
+      // Directory removed or unavailable concurrently; return what we have.
     }
     return out;
   }

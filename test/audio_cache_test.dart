@@ -78,4 +78,11 @@ void main() {
     expect(left.every((f) => f.lengthSync() == 100), isTrue);
     expect(await cache.sizeBytes(), lessThanOrEqualTo(1000));
   });
+
+  test('trim and sizeBytes tolerate a missing or concurrently deleted directory', () async {
+    final missing = Directory(p.join(dir.path, 'gone'));
+    final cache = AudioCache(missing);
+    await cache.trim(1000);
+    expect(await cache.sizeBytes(), 0);
+  });
 }
