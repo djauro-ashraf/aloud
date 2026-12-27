@@ -25,10 +25,10 @@ launch() {
   fi
   if ! adb shell pidof "$APP" >/dev/null; then
     echo "SMOKE TEST FAILED: the app is not running (log: smoke-logcat.txt)"
-    echo "--- Relevant logcat lines ---"
-    grep -iE "aloud|flutter|fatal|exception|signal|abort|crash|died|am_proc|androidruntime|linker|dlopen" smoke-logcat.txt | tail -n 120 || true
-    echo "--- Last 40 logcat lines ---"
-    tail -n 40 smoke-logcat.txt || true
+    echo "--- Aloud / Flutter / Crash logcat lines ---"
+    grep -iE "aloud|flutter|MainActivity|AndroidRuntime|FATAL|Fatal signal|SIGABRT|SIGSEGV|tombstone|ActivityTaskManager.*aloud|Process.*aloud" smoke-logcat.txt | head -n 150 || true
+    echo "--- Processes ---"
+    adb shell ps -A | grep -iE "aloud|flutter" || true
     exit 1
   fi
 }
