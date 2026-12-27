@@ -16,8 +16,9 @@ PREVIOUS="${2:-}"
 
 launch() {
   adb logcat -c
-  adb shell monkey -p "$APP" -c android.intent.category.LAUNCHER 1 >/dev/null
-  sleep 20
+  adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+  adb shell am start -W -S -n "$APP/.MainActivity"
+  sleep 15
   adb logcat -d > smoke-logcat.txt
   if grep -E "Error registering plugin|MissingPluginException|Invalid component registrar|Could not instantiate .*Registrar|FATAL EXCEPTION" smoke-logcat.txt; then
     echo "SMOKE TEST FAILED: see the lines above (full log: smoke-logcat.txt)"
@@ -26,7 +27,7 @@ launch() {
   if ! adb shell pidof "$APP" >/dev/null; then
     echo "SMOKE TEST FAILED: the app is not running (log: smoke-logcat.txt)"
     echo "--- Aloud / Flutter / Crash logcat lines ---"
-    grep -iE "aloud|flutter|MainActivity|AndroidRuntime|FATAL|Fatal signal|SIGABRT|SIGSEGV|tombstone|ActivityTaskManager.*aloud|Process.*aloud" smoke-logcat.txt | head -n 150 || true
+    grep -iE "aloud|flutter|MainActivity|AndroidRuntime|FATAL|Fatal signal|SIGABRT|SIGSEGV|tombstone|ActivityTaskManager.*aloud|Start proc.*aloud" smoke-logcat.txt | head -n 150 || true
     echo "--- Processes ---"
     adb shell ps -A | grep -iE "aloud|flutter" || true
     exit 1
@@ -37,8 +38,9 @@ adb wait-for-device
 if [ -n "$PREVIOUS" ]; then
   adb uninstall "$APP" >/dev/null 2>&1 || true
   adb install "$PREVIOUS"
-  adb shell monkey -p "$APP" -c android.intent.category.LAUNCHER 1 >/dev/null
-  sleep 15
+  adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+  adb shell am start -W -n "$APP/.MainActivity"
+  sleep 10
   adb shell am force-stop "$APP"
 fi
 adb install -r "$NEW"
