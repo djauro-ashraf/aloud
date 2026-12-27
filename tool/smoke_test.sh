@@ -17,7 +17,7 @@ PREVIOUS="${2:-}"
 launch() {
   adb logcat -c
   adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
-  adb shell am start -W -S -n "$APP/.MainActivity"
+  adb shell am start -W -S --activity-clear-task -n "$APP/.MainActivity"
   sleep 15
   adb logcat -d > smoke-logcat.txt
   if grep -E "Error registering plugin|MissingPluginException|Invalid component registrar|Could not instantiate .*Registrar|FATAL EXCEPTION" smoke-logcat.txt; then
@@ -38,6 +38,9 @@ adb wait-for-device
 if [ -n "$PREVIOUS" ]; then
   adb uninstall "$APP" >/dev/null 2>&1 || true
   adb install "$PREVIOUS"
+  # Avoid leaving PermissionController's GrantPermissionsActivity on top of the
+  # task after am force-stop, which swallows the post-upgrade launch intent.
+  adb shell pm grant "$APP" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
   adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
   adb shell am start -W -n "$APP/.MainActivity"
   sleep 10
